@@ -52,7 +52,7 @@ The running total includes every input trade and uses `trade_id` to break timest
 | 3006 | No | 500,000 | 1 |
 | 3007 | No | 750,000 | 2 |
 
-### Scaling to 500 million rows
+### DuckDB execution plan
 
 Run this in a SQL cell in the DuckDB UI to profile the calculation on the loaded data.
 
@@ -60,6 +60,22 @@ Run this in a SQL cell in the DuckDB UI to profile the calculation on the loaded
 explain analyze
 select * from trades.main.int_trade_metrics;
 ```
+
+The diagram follows the main operators in execution order. Start at the bottom when reading DuckDB’s printed plan.
+
+```mermaid
+flowchart TD
+    scan["TABLE_SCAN · read 7 rows from raw_trades"]
+    neighbours["WINDOW · LAG and LEAD find matching trade neighbours"]
+    running["WINDOW · SUM accumulates notional per trader"]
+    ranking["WINDOW · RANK orders trades within each instrument"]
+    result["PROJECTION · return 7 rows with 9 columns"]
+    scan --> neighbours --> running --> ranking --> result
+```
+
+The sample run took **4.1 ms** in total. Each window kept all seven rows. DuckDB displayed individual operator timings as `0.00s` at the printed precision, so this run verifies the execution path. Use representative data to measure the relative cost of the windows.
+
+### Scaling to 500 million rows
 
 1. **Measure the full query.** Run `EXPLAIN ANALYZE` on representative data that includes the busiest traders and instruments. The three windows group and sort trades differently. Time each window separately if you need to identify which one dominates. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
