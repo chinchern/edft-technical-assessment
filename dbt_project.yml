@@ -18,5 +18,7 @@ models:
   edft_assessment:
     staging:
       +materialized: view
+    intermediate:
+      +materialized: view
     marts:
       +materialized: table
