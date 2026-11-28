@@ -173,13 +173,10 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
 ## 3. Architecture and observability
 
-### Idempotent reruns
+### 1. How can we rerun a date without creating duplicates?
 
-- **Replay the same input.** Record which source files or feed offsets belong to each date and keep their original arrival order. A rerun for September 1 reads that same batch and picks the same last valid arrival for each key.
-- **Insert or update by the trade key.** Put a unique constraint on `(trader_id, instrument, trade_ts)`. Insert a key the first time it appears and update it only if the incoming source sequence is newer. For example, rerunning a batch containing T01’s 08:00 UTC POWER trade leaves one row for that key.
-- **Commit the rows and the batch status together.** If the database connection drops after the commit, the next attempt can check the batch status to see whether the load already succeeded.
-
-For a target table named `loaded_trades` with that unique constraint, run this insert twice. The table still has one row for T01’s 08:00 trade, with a price of `85.20` and source sequence `101`.
+- Save the input file or feed offsets and the original arrival sequence. Replay that same input on a rerun.
+- Give the destination a unique key on `(trader_id, instrument, trade_ts)`. Insert a new key and update an existing one only when the incoming sequence is newer. Commit the trade rows and batch status in the same transaction.
 
 ```sql
 insert into loaded_trades (trader_id, instrument, trade_ts, price, source_sequence)
@@ -189,35 +186,74 @@ set price = excluded.price, source_sequence = excluded.source_sequence
 where excluded.source_sequence > loaded_trades.source_sequence;
 ```
 
-### Load retries and error handling
+Run the insert twice. T01’s 08:00 trade still occupies one row. If sequence 102 arrives with a new price, it updates that row.
 
-- **Retry temporary failures.** If the database connection times out or a transaction hits a deadlock, retry the same batch in a fresh transaction. For example, wait roughly 1, 2 and 4 seconds between attempts. Add a small random delay so concurrent jobs spread out their retries.
-- **Quarantine permanent row failures.** If the load policy allows partial success, send a row the database permanently rejects to a dead-letter table. Record its batch ID, row ID, error and source location so someone can fix and replay it.
-- **Alert when the load needs attention.** A missing destination column should fail the load and alert the owner immediately. Also alert when retries run out or rejects exceed the agreed threshold. Track attempts, rows loaded, rejects and load time.
+### 2. What happens when the database load fails?
 
-| Load event | Example outcome |
-| --- | --- |
-| Batch `2025-09-01` times out | Wait about one second, then retry that batch ID. |
-| The database rejects trade `3002` because its instrument is unknown | If partial loads are allowed, record `2025-09-01`, `3002`, the source file and `unknown instrument` in the dead-letter table. |
-| All attempts time out | Mark the batch as failed and alert the pipeline owner. |
+- Retry timeouts and deadlocks with increasing delays and a little random jitter. Each retry uses the same batch ID and a fresh transaction.
+- If partial loads are allowed, put permanently rejected rows in a dead-letter table with their batch ID, source row and error. Alert when retries run out, the reject threshold is exceeded, or a permanent batch error occurs.
 
-### Scheduling and monitoring
+```python
+from random import uniform
+from time import sleep
 
-- **Choose Apache Airflow.** Schedule a daily workflow with three tasks in order: extract, validate and load. Airflow shows which task failed and lets operators rerun a past date. [Airflow timetables](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html) · [Airflow backfills](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
-- **Give every run a clear date window.** For example, a September 1 backfill should read the same midnight-to-midnight UTC window as the original run. Use an Airflow pool to limit how many load tasks write to the database at once.
-- **Monitor the data and the job.** Show input rows, rejects, duplicates removed, rows loaded and load time. If the September 1 file misses its expected arrival time, alert the pipeline owner even if no load task has started.
-
-```text
-2025-09-01 run → extract: 7 rows → validate: 7 clean, 0 rejected → load: 7 committed
+batch_id = "2025-09-01"
+for delay in (0, 1, 2, 4):
+    if delay:
+        sleep(delay + uniform(0, 0.25))
+    try:
+        load_in_transaction(batch_id)
+        break
+    except TemporaryDatabaseError:
+        continue
+    except PermanentDatabaseError:
+        alert_owner(batch_id)
+        raise
+else:
+    alert_owner(batch_id)
+    raise RuntimeError(f"Retries exhausted for {batch_id}")
 ```
 
-### Schema evolution
+The database adapter would supply the load function and classify its errors. For example, a timeout retries the batch after about one second. A missing destination column alerts the owner immediately.
 
-- **Introduce optional columns in stages.** If the feed adds `venue`, add a nullable `venue` column to the destination first. Then update the Pydantic model and the load mapping to accept it. An older file still loads with `venue = null`, and a new file can load a value such as `"EEX"`.
-- **Test both formats.** Run an older file and a new file through validation and loading. Keep explicit column lists in downstream queries so adding `venue` does not change their output.
-- **Version changes that affect consumers.** If the source renames `instrument` to `product_code`, introduce a new schema version and let consumers migrate during a compatibility period. Keep the original raw files so each batch can be replayed with the right mapping.
+### 3. What would we use to schedule and monitor it?
 
-| Source record | Value stored in the new `venue` column |
-| --- | --- |
-| Older file with trade `3001` and no `venue` field | `NULL` |
-| Newer file with trade `3008` and `venue="EEX"` | `EEX` |
+- Use **Apache Airflow** to run the three steps in order, inspect failed tasks and backfill a date. Use each run’s data interval to pick the input. [Airflow timetables](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html) · [Airflow backfills](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
+- Track input, rejects, duplicates removed and rows committed. Alert on failed tasks and late or missing files.
+
+```python
+from datetime import datetime, timezone
+
+from airflow.sdk import CronDataIntervalTimetable, dag
+
+
+@dag(
+    schedule=CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
+    start_date=datetime(2025, 9, 1, tzinfo=timezone.utc),
+    catchup=False,
+)
+def daily_trades():
+    load(validate(extract()))  # Application tasks defined with @task.
+
+
+daily_trades()
+```
+
+For September 1, `extract` reads that day’s UTC interval and passes a file reference to `validate`. With the sample data, `load` commits seven rows. The same interval applies to a September 1 backfill.
+
+### 4. How would we add a column safely?
+
+- For a new optional field such as `venue`, add a nullable destination column first. Then update validation, the list of retained input columns and the load mapping.
+- Test one old file and one new file. For a breaking change such as renaming `instrument`, version the schema and give consumers time to migrate.
+
+```python
+from typing import Optional
+
+from q2_pipeline import Trade
+
+
+class TradeV2(Trade):
+    venue: Optional[str] = None
+```
+
+With the same six trade fields, an older row without `venue` loads as SQL `NULL`. A newer row with `venue="EEX"` stores `EEX`.
