@@ -54,7 +54,9 @@ The running total includes every input trade and uses `trade_id` to break timest
 
 ### Scaling to 500 million rows
 
-1. **Establish a baseline.** After running `dbt build`, open a SQL cell in the DuckDB UI and run the query below.
+Suppose the warehouse holds **500 million historical trades** and receives **100,000 new trades a day**. The first build calculates metrics for the full history. On later days, use the new trades and saved results to avoid rebuilding the full history each time.
+
+1. **See what the query does.** After running `dbt build`, paste this into a SQL cell in the DuckDB UI.
 
    ```sql
    explain analyze
@@ -63,19 +65,21 @@ The running total includes every input trade and uses `trade_id` to break timest
 
    <img width="1700" height="1058" alt="DuckDB EXPLAIN ANALYZE output for int_trade_metrics" src="https://github.com/user-attachments/assets/5cfea961-4877-45bf-80b1-e8deafe945b4" />
 
-   Read the plan from the bottom up. The scan reads seven rows from `raw_trades`. Three `WINDOW` operators find duplicate candidates, calculate running notional and rank trades. The final projection returns seven rows with nine columns.
+   Read the plan from the bottom up. In the screenshot, DuckDB reads seven trades and runs three `WINDOW` operations. These check for duplicates, calculate running totals and assign ranks. The **4.1 ms** is for the sample run. To find what takes the most time at scale, run the same query on a large dataset with a realistic mix of traders and instruments. Record how long it takes and how many rows it processes. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-   The seven-row run took **4.1 ms** and shows the execution path. Establish a performance baseline on representative trade history that includes the busiest traders and instruments. Record wall-clock time, rows processed and temporary disk usage. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
+2. **Read fewer columns on the first build.** If the source has 30 columns, read the six the query needs. This reduces how much data DuckDB has to read and carry through the window calculations. Store the finished results in the fact table so reports can read them directly.
 
-2. **Keep the initial build narrow.** Read only the six required columns and omit a final global sort when writing the fact table. All 500 million trades still contribute to the first full build. Once built, downstream queries can read the stored metrics without rerunning the windows.
+3. **Check duplicates around the day you’re processing.** Store trades by date so DuckDB can skip older dates. When processing Tuesday, read Tuesday’s trades plus the last 60 seconds of Monday and the first 60 seconds of Wednesday.
 
-3. **Scan only the relevant dates for duplicate flags.** For daily refreshes, lay out the source by trade date, for example in date-partitioned Parquet. Read the target day plus 60 seconds on either side. Matching trades at 23:59:45 and 00:00:15 are only 30 seconds apart. Calculate the flags first, then keep the rows for the requested day. Finalising the last minute requires the following minute of feed data.
+   For example, matching trades at Monday **23:59:45** and Tuesday **00:00:15** are 30 seconds apart. Use both trades to flag the duplicate, then keep Tuesday’s rows for Tuesday’s output.
 
-4. **Reuse each trader’s closing total.** Store each trader’s cumulative notional at the end of the previous day. Sort only today’s trades for the running sum and add the saved total. For example, if T01 closed at 300,000 and their first trade today is 50,000, that row shows 350,000.
+4. **Start each trader’s total from yesterday’s close.** If T01 ended Monday at **300,000** and traded **50,000** and **20,000** on Tuesday, the two Tuesday rows show **350,000** and **370,000**. Save **370,000** for Wednesday. This lets you sort and sum Tuesday’s trades using one saved number for T01.
 
-5. **Rank from counts where there are many ties.** Maintain one count per `(instrument, notional)` and calculate the cumulative count of higher notionals within each instrument. Rank is that count plus one. This sorts one row per distinct notional value in each instrument, which can be much smaller than sorting all trades. Join to that lookup at read time so historical rows get current ranks.
+5. **Count trades with the same notional once per value.** Suppose Brent has **100 trades at 500,000**, **200 at 250,000**, and **50 at 100,000**. Sort three rows of counts to assign ranks to all 350 trades. Trades at **250,000** rank **101st** because 100 trades have a higher notional. This saves work when lots of trades share the same values. Keep the counts current and use them to show current ranks for older trades too.
 
-6. **Validate incremental refreshes.** Recheck duplicate flags within 60 seconds of late or corrected trades, update running totals from the affected point forward for each affected trader, and refresh ranks for affected instruments. Compare the incremental results with a full recalculation on the same data. Compare refresh time, rows processed and temporary disk usage with the full-refresh baseline before adopting the design.
+6. **Handle late trades and check the results.** Suppose a Tuesday trade for **10,000** arrives on Wednesday and belongs between T01’s two Tuesday trades. T01’s second original Tuesday trade now shows **380,000**, and Wednesday starts from that corrected total. Recheck duplicate flags within 60 seconds of the late trade and update ranks for its instrument.
+
+   Run the daily approach and a full rebuild on the same test data. Check that they produce the same results, then compare elapsed time and rows processed to see how much work the daily approach saves.
 
 ## 2. ETL and validation
 
