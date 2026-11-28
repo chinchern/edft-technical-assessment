@@ -75,7 +75,63 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
    For example, matching trades at Monday **23:59:45** and Tuesday **00:00:15** are 30 seconds apart. Use both trades to flag the duplicate, then keep Tuesday’s rows for Tuesday’s output.
 
+   Run this in the DuckDB UI after `dbt build`. It uses September 1, the day in the CSV. The first filter keeps the extra minute on each side. The final filter runs after the neighbour check and returns only the target day.
+
+   ```sql
+   with neighbours as (
+       select
+           trade_id,
+           trade_ts,
+           lag(trade_ts) over (matching_trades) as previous_ts,
+           lead(trade_ts) over (matching_trades) as next_ts
+       from trades.main.stg_trades
+       where trade_ts >= timestamp '2025-09-01 00:00:00' - interval '60 seconds'
+           and trade_ts < timestamp '2025-09-02 00:00:00' + interval '60 seconds'
+       window matching_trades as (
+           partition by trader_id, instrument, notional, price
+           order by trade_ts, trade_id
+       )
+   )
+   select
+       trade_id,
+       coalesce(trade_ts - previous_ts <= interval '60 seconds', false)
+       or coalesce(next_ts - trade_ts <= interval '60 seconds', false)
+           as is_suspected_dup
+   from neighbours
+   where trade_ts >= timestamp '2025-09-01 00:00:00'
+       and trade_ts < timestamp '2025-09-02 00:00:00'
+   order by trade_id;
+   ```
+
+   The sample flags trades **3001, 3002, 3003 and 3005**.
+
 4. **Start each trader’s total from yesterday’s close.** If T01 ended Monday at **300,000** and traded **50,000** and **20,000** on Tuesday, the two Tuesday rows show **350,000** and **370,000**. Save **370,000** for Wednesday. This lets you sort and sum Tuesday’s trades using one saved number for T01.
+
+   Paste this example into a new DuckDB SQL cell. The two `values` blocks stand for the saved balances and Tuesday’s incoming trades.
+
+   ```sql
+   with opening_balances (trader_id, closing_notional) as (
+       values ('T01', 300000)
+   ),
+   new_trades (trade_id, trader_id, trade_ts, notional) as (
+       values
+           (1, 'T01', timestamp '2025-09-02 09:00:00', 50000),
+           (2, 'T01', timestamp '2025-09-02 10:00:00', 20000)
+   )
+   select
+       t.trade_id,
+       t.notional,
+       coalesce(b.closing_notional, 0) + sum(t.notional) over (
+           partition by t.trader_id
+           order by t.trade_ts, t.trade_id
+           rows between unbounded preceding and current row
+       ) as running_notional
+   from new_trades as t
+   left join opening_balances as b on t.trader_id = b.trader_id
+   order by t.trade_id;
+   ```
+
+   The query returns **350,000** and **370,000**. A trader making their first trade starts at zero.
 
 5. **Count trades with the same notional once per value.** Suppose Brent has **100 trades at 500,000**, **200 at 250,000**, and **50 at 100,000**. Sort three rows of counts to assign ranks to all 350 trades. Trades at **250,000** rank **101st** because 100 trades have a higher notional. This saves work when lots of trades share the same values. Keep the counts current and use them to show current ranks for older trades too.
 
