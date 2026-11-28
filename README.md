@@ -1,3 +1,5 @@
+<img width="1700" height="1058" alt="Screenshot 2026-11-28 at 12 57 46" src="https://github.com/user-attachments/assets/80506ff0-f43f-49dc-a24e-182c0bbc2a72" />
+<img width="1700" height="1058" alt="Screenshot 2026-11-28 at 12 57 46" src="https://github.com/user-attachments/assets/acd5cf9e-7cc2-4146-a2fa-796065e0589d" />
 # Senior Data Engineer Technical Assessment
 
 | Question | Solution |
@@ -60,6 +62,7 @@ The running total includes every input trade and uses `trade_id` to break timest
    explain analyze
    select * from trades.main.int_trade_metrics;
    ```
+<img width="1700" height="1058" alt="Screenshot 2026-11-28 at 12 57 46" src="https://github.com/user-attachments/assets/5cfea961-4877-45bf-80b1-e8deafe945b4" />
 
    Read the plan from the bottom up. The scan reads seven rows from `raw_trades`. Three `WINDOW` operators find duplicate candidates, calculate running notional and rank trades. The final projection returns seven rows with nine columns.
 
