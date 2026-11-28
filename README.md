@@ -175,16 +175,24 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
 ### Idempotent reruns
 
-Land the input immutably and identify the exact files or offsets for each logical date. Carry a stable source arrival sequence through validation and staging so replay preserves the same winner. Stage the validated winners and load them in one transaction with a unique constraint on `(trader_id, instrument, trade_ts)`. Upsert only when the incoming arrival sequence is newer, so a replay leaves the target unchanged and older overlapping runs cannot overwrite newer arrivals. Write the batch's committed status in the same transaction.
+- **Replay the same input.** Record which source files or feed offsets belong to each date and keep their original arrival order. A rerun for September 1 reads that same batch and picks the same last valid arrival for each key.
+- **Insert or update by the trade key.** Put a unique constraint on `(trader_id, instrument, trade_ts)`. Insert a key the first time it appears and update it only if the incoming source sequence is newer. For example, rerunning a batch containing T01’s 08:00 UTC POWER trade leaves one row for that key.
+- **Commit the rows and the batch status together.** If the database connection drops after the commit, the next attempt can check the batch status to see whether the load already succeeded.
 
 ### Load retries and error handling
 
-Retry transient connection failures, deadlocks and serialization failures with capped exponential backoff and jitter. Start each attempt with a fresh transaction and use the same batch ID and upsert rules, which also handles a lost commit acknowledgement. Quarantine permanent row failures when the batch contract permits skipping them. Record batch and row identifiers, the error, and a pointer to the immutable source for replay. Fail and alert on batch-level schema or configuration errors, exhausted retries, or rejects above an agreed threshold. Track attempted loads, committed rows, rejects and load latency.
+- **Retry temporary failures.** If the database connection times out or a transaction hits a deadlock, retry the same batch in a fresh transaction. For example, wait roughly 1, 2 and 4 seconds between attempts. Add a small random delay so concurrent jobs spread out their retries.
+- **Quarantine permanent row failures.** If the load policy allows partial success, send a row the database permanently rejects to a dead-letter table. Record its batch ID, row ID, error and source location so someone can fix and replay it.
+- **Alert when the load needs attention.** A missing destination column should fail the load and alert the owner immediately. Also alert when retries run out or rejects exceed the agreed threshold. Track attempts, rows loaded, rejects and load time.
 
 ### Scheduling and monitoring
 
-Use Apache Airflow for a daily DAG with separate extract, validate and load tasks. Use an explicit daily data-interval timetable so scheduled runs and backfills use the same input boundaries, and limit concurrent writers through an Airflow pool. Send alerts for failed tasks and late or missing batches, and publish input, reject, deduplication and output counts with load latency. [Airflow timetables](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html) · [Airflow backfills](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
+- **Choose Apache Airflow.** Schedule a daily workflow with three tasks in order: extract, validate and load. Airflow shows which task failed and lets operators rerun a past date. [Airflow timetables](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html) · [Airflow backfills](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
+- **Give every run a clear date window.** For example, a September 1 backfill should read the same midnight-to-midnight UTC window as the original run. Use an Airflow pool to limit how many load tasks write to the database at once.
+- **Monitor the data and the job.** Show input rows, rejects, duplicates removed, rows loaded and load time. If the September 1 file misses its expected arrival time, alert the pipeline owner even if no load task has started.
 
 ### Schema evolution
 
-Keep the raw feed and version the schema contract. For a new optional column, add the nullable destination field first, then deploy a mapping that accepts and validates the field when present and supplies null for older batches. Keep downstream column lists explicit and test old and new payloads through the same pipeline. For incompatible changes such as a rename or type change, publish a new contract version and migrate consumers with a compatibility period.
+- **Introduce optional columns in stages.** If the feed adds `venue`, add a nullable `venue` column to the destination first. Then update the Pydantic model and the load mapping to accept it. An older file still loads with `venue = null`, and a new file can load a value such as `"EEX"`.
+- **Test both formats.** Run an older file and a new file through validation and loading. Keep explicit column lists in downstream queries so adding `venue` does not change their output.
+- **Version changes that affect consumers.** If the source renames `instrument` to `product_code`, introduce a new schema version and let consumers migrate during a compatibility period. Keep the original raw files so each batch can be replayed with the right mapping.
