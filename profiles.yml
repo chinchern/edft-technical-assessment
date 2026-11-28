@@ -1,0 +1,8 @@
+edft_assessment:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: trades.duckdb
+      schema: main
+      threads: 1

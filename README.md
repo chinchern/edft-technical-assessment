@@ -2,24 +2,39 @@
 
 | Question | Solution |
 | --- | --- |
-| 1. Trade analysis | [q1_trades.sql](q1_trades.sql) |
+| 1. Trade analysis | [dbt trade metrics model](models/marts/fct_trade_metrics.sql) |
 | 2. ETL and validation | [q2_pipeline.py](q2_pipeline.py) |
 | 3. Architecture and observability | [Written answers](#3-architecture-and-observability) |
 
 ## Run locally
 
-Use Python 3.9 or later. The test suite loads the seven sample trades into an in-memory DuckDB database and sends the same rows through the pandas pipeline.
+Use Python 3.9 or later. dbt builds Q1 in a local DuckDB file, and the Python tests for Q2 read the same sample CSV.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+dbt build --profiles-dir .
 python -m unittest -v
 ```
 
-Call `run_pipeline(source_df)` with your DataFrame to run Q2 independently. Run `q1_trades.sql` against a DuckDB table named `trades` with the six source columns. The [test fixture](test_assessment.py) shows the table definition and sample input.
+This command previews all seven result rows after the build.
+
+```sh
+dbt show --profiles-dir . --inline "select * from {{ ref('fct_trade_metrics') }} order by trade_id" --limit 7
+```
+
+Call `run_pipeline(source_df)` with your DataFrame to run Q2 independently.
 
 ## 1. Trade analysis
+
+| dbt step | Relation | Responsibility |
+| --- | --- | --- |
+| Seed | [`raw_trades`](seeds/raw_trades.csv) | Load the seven assessment trade records into DuckDB. |
+| Staging view | [`stg_trades`](models/staging/stg_trades.sql) | Cast identifiers, timestamps, whole-number notionals and fixed-point prices. Test required fields and unique trade IDs. |
+| Fact table | [`fct_trade_metrics`](models/marts/fct_trade_metrics.sql) | Compute the duplicate flag, running notional and rank with window functions at one row per trade. |
+
+`dbt build` runs the seed, models and tests in dependency order. A unit test covers the 60-second boundary, timestamp ties and rank gaps. A data test checks the actual seeded results against the table below. For a production feed, staging would read from an ingestion-managed source table declared with `source()`. The fact model would continue to reference the staging view.
 
 A trade is flagged if it has any peer with the same trader, instrument, notional and price at most 60 seconds away. Both members of a matching pair are flagged, including pairs with identical timestamps. Checking the immediately preceding and following rows within each group is sufficient because every other timestamp in that direction is at least as far away. Use fixed-point prices in SQL so the duplicate key compares exact values.
 

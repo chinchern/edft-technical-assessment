@@ -1,10 +1,9 @@
--- DuckDB. The input has a unique trade_id and non-null trade fields.
 WITH duplicate_neighbours AS (
     SELECT
         trade_id, trader_id, instrument, notional, price, trade_ts,
         LAG(trade_ts) OVER (duplicate_order) AS previous_ts,
         LEAD(trade_ts) OVER (duplicate_order) AS next_ts
-    FROM trades
+    FROM {{ ref('stg_trades') }}
     WINDOW duplicate_order AS (
         PARTITION BY trader_id, instrument, notional, price
         ORDER BY trade_ts, trade_id
@@ -29,4 +28,4 @@ SELECT
         PARTITION BY instrument
         ORDER BY notional DESC
     ) AS notional_rank
-FROM duplicate_neighbours;
+FROM duplicate_neighbours

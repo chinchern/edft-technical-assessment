@@ -1,0 +1,37 @@
+version: 2
+
+models:
+  - name: fct_trade_metrics
+    description: Duplicate flags, running totals and ranks at the individual trade grain.
+    columns:
+      - name: trade_id
+        data_tests: [not_null, unique]
+      - name: is_suspected_dup
+        description: True when another trade with the same trader, instrument, notional and price is within 60 seconds.
+      - name: running_notional
+        description: Cumulative notional per trader ordered by trade timestamp and trade ID.
+      - name: notional_rank
+        description: Descending notional rank within an instrument, with gaps after ties.
+
+unit_tests:
+  - name: trade_metric_boundaries
+    model: fct_trade_metrics
+    given:
+      - input: ref('stg_trades')
+        rows:
+          - {trade_id: 2, trader_id: T, instrument: GAS, notional: 100, price: 10, trade_ts: "2025-09-02 00:00:00"}
+          - {trade_id: 1, trader_id: T, instrument: GAS, notional: 100, price: 10, trade_ts: "2025-09-01 23:59:00"}
+          - {trade_id: 3, trader_id: T, instrument: GAS, notional: 100, price: 10, trade_ts: "2025-09-02 00:01:00.000001"}
+          - {trade_id: 5, trader_id: T, instrument: GAS, notional: 100, price: 11, trade_ts: "2025-09-02 00:01:00.000001"}
+          - {trade_id: 4, trader_id: T, instrument: GAS, notional: 50, price: 10, trade_ts: "2025-09-02 00:01:00.000001"}
+          - {trade_id: 6, trader_id: U, instrument: POWER, notional: 25, price: 10, trade_ts: "2025-09-02 00:00:00"}
+          - {trade_id: 7, trader_id: U, instrument: POWER, notional: 25, price: 10, trade_ts: "2025-09-02 00:00:00"}
+    expect:
+      rows:
+        - {trade_id: 1, is_suspected_dup: true, running_notional: 100, notional_rank: 1}
+        - {trade_id: 2, is_suspected_dup: true, running_notional: 200, notional_rank: 1}
+        - {trade_id: 3, is_suspected_dup: false, running_notional: 300, notional_rank: 1}
+        - {trade_id: 4, is_suspected_dup: false, running_notional: 350, notional_rank: 5}
+        - {trade_id: 5, is_suspected_dup: false, running_notional: 450, notional_rank: 1}
+        - {trade_id: 6, is_suspected_dup: true, running_notional: 25, notional_rank: 1}
+        - {trade_id: 7, is_suspected_dup: true, running_notional: 50, notional_rank: 1}

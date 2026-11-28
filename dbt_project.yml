@@ -1,0 +1,22 @@
+name: edft_assessment
+version: "1.0.0"
+config-version: 2
+profile: edft_assessment
+
+seeds:
+  edft_assessment:
+    raw_trades:
+      +column_types:
+        trade_id: varchar
+        trader_id: varchar
+        instrument: varchar
+        notional: varchar
+        price: varchar
+        trade_ts: varchar
+
+models:
+  edft_assessment:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
