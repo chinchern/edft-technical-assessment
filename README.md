@@ -285,3 +285,20 @@ class TradeV2(Trade):
 ```
 
 With the same six trade fields, an older row without `venue` loads as SQL `NULL`. A newer row with `venue="EEX"` stores `EEX`.
+
+**Another option is to land the raw record as JSON.** Keep the original payload and extract named, typed columns in staging. A new source field can land in the JSON immediately. Add it to the staging schema once downstream users need it and validate the field when you expose it. The raw payload also lets you backfill it later.
+
+```sql
+with raw_trades (payload) as (
+    values
+        (json '{"trade_id": 3001}'),
+        (json '{"trade_id": 3008, "venue": "EEX"}')
+)
+select
+    cast(json_extract_string(payload, '$.trade_id') as bigint) as trade_id,
+    json_extract_string(payload, '$.venue') as venue
+from raw_trades
+order by trade_id;
+```
+
+Staging returns `(3001, NULL)` and `(3008, 'EEX')`. Keep the staged column list explicit so other new JSON keys stay in the raw payload until you choose to expose them. [DuckDB JSON functions](https://duckdb.org/docs/current/data/json/json_functions)
