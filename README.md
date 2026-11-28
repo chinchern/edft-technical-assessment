@@ -54,7 +54,7 @@ The running total includes every input trade and uses `trade_id` to break timest
 
 ### Scaling to 500 million rows
 
-1. **Measure the full query.** After running `dbt build`, open a SQL cell in the DuckDB UI and run the query below.
+1. **Establish a baseline.** After running `dbt build`, open a SQL cell in the DuckDB UI and run the query below.
 
    ```sql
    explain analyze
@@ -64,17 +64,17 @@ The running total includes every input trade and uses `trade_id` to break timest
 
    Read the plan from the bottom up. The scan reads seven rows from `raw_trades`. Three `WINDOW` operators find duplicate candidates, calculate running notional and rank trades. The final projection returns seven rows with nine columns.
 
-   The sample took **4.1 ms** in total. To identify which window costs the most at scale, rerun the query on representative data that includes the busiest traders and instruments. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
+   The seven-row run took **4.1 ms** and shows the execution path. Establish a performance baseline on representative trade history that includes the busiest traders and instruments. Record wall-clock time, rows processed and temporary disk usage. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-2. **Reduce the cost of sorting.** Read only the six trade columns the query needs. Give DuckDB enough temporary disk space for sorts that exceed memory, and write the result directly to the fact table. Add a final sort only if a consumer needs ordered output. Use the timings from step 1 to decide whether clustering or a lookup table is worth maintaining.
+2. **Keep the initial build narrow.** Read only the six required columns and omit a final global sort when writing the fact table. All 500 million trades still contribute to the first full build. Once built, downstream queries can read the stored metrics without rerunning the windows.
 
-3. **Check daily duplicates across midnight.** For a daily refresh, read the day plus 60 seconds on either side. Matching trades at 23:59:45 and 00:00:15 are only 30 seconds apart. Calculate the flags first, then keep the rows for the requested day. Finalising the last minute requires the following minute of feed data.
+3. **Scan only the relevant dates for duplicate flags.** For daily refreshes, lay out the source by trade date, for example in date-partitioned Parquet. Read the target day plus 60 seconds on either side. Matching trades at 23:59:45 and 00:00:15 are only 30 seconds apart. Calculate the flags first, then keep the rows for the requested day. Finalising the last minute requires the following minute of feed data.
 
-4. **Carry forward each trader’s balance.** Store each trader’s cumulative notional at the end of the previous day. Add today’s running sum to that opening value. For example, if T01 closed at 300,000 and their first trade today is 50,000, that row shows 350,000.
+4. **Reuse each trader’s closing total.** Store each trader’s cumulative notional at the end of the previous day. Sort only today’s trades for the running sum and add the saved total. For example, if T01 closed at 300,000 and their first trade today is 50,000, that row shows 350,000.
 
-5. **Rank against the full instrument history.** A new trade’s rank is one plus the number of trades in that instrument with a strictly higher notional. If many trades share the same notional, maintain counts by instrument and notional and sum the counts above each value. Joining this lookup when reading the fact table gives historical rows the current ranks.
+5. **Rank from counts where there are many ties.** Maintain one count per `(instrument, notional)` and calculate the cumulative count of higher notionals within each instrument. Rank is that count plus one. This sorts one row per distinct notional value in each instrument, which can be much smaller than sorting all trades. Join to that lookup at read time so historical rows get current ranks.
 
-6. **Reconcile late or corrected trades.** Recheck duplicate flags within 60 seconds of the affected timestamps, update running totals from the affected point forward for each affected trader, and refresh ranks for each affected instrument. Compare the incremental output with a full calculation over a representative test dataset before adopting the daily approach.
+6. **Validate incremental refreshes.** Recheck duplicate flags within 60 seconds of late or corrected trades, update running totals from the affected point forward for each affected trader, and refresh ranks for affected instruments. Compare the incremental results with a full recalculation on the same data. Compare refresh time, rows processed and temporary disk usage with the full-refresh baseline before adopting the design.
 
 ## 2. ETL and validation
 
