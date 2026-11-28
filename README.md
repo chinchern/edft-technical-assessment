@@ -1,5 +1,3 @@
-<img width="1700" height="1058" alt="Screenshot 2026-11-28 at 12 57 46" src="https://github.com/user-attachments/assets/80506ff0-f43f-49dc-a24e-182c0bbc2a72" />
-<img width="1700" height="1058" alt="Screenshot 2026-11-28 at 12 57 46" src="https://github.com/user-attachments/assets/acd5cf9e-7cc2-4146-a2fa-796065e0589d" />
 # Senior Data Engineer Technical Assessment
 
 | Question | Solution |
