@@ -72,6 +72,22 @@ class PipelineTests(unittest.TestCase):
             result["clean"]["trade_ts"].tolist(), [pd.Timestamp("2025-09-01", tz="UTC")]
         )
 
+    def test_nanosecond_timestamps_stay_distinct(self):
+        source = pd.DataFrame(
+            [
+                (1, "T", "GAS", 100, 10, "2025-09-01T08:00:00.000000001Z"),
+                (2, "T", "GAS", 100, 10, "2025-09-01T08:00:00.000000002Z"),
+                (3, "T", "GAS", 100, 10, "2500-09-01T08:00:00Z"),
+            ],
+            columns=COLUMNS,
+        )
+        with self.assertLogs("q2_pipeline", level="WARNING"):
+            result = run_pipeline(source)
+
+        self.assertEqual(result["clean"]["trade_id"].tolist(), [1, 2])
+        self.assertEqual(result["clean"]["trade_ts"].dt.nanosecond.tolist(), [1, 2])
+        self.assertEqual(result["rejected"]["source_row"].tolist(), [2])
+
 
 if __name__ == "__main__":
     unittest.main()

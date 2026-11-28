@@ -1,10 +1,17 @@
 """Validate and deduplicate one batch of trades in source arrival order."""
 
 import logging
+import re
 from decimal import Decimal, InvalidOperation
-from math import isfinite
 
 import pandas as pd
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    FiniteFloat,
+    ValidationError,
+    field_validator,
+)
 
 LOGGER = logging.getLogger(__name__)
 SCHEMA = {
@@ -18,47 +25,59 @@ SCHEMA = {
 KEY = ["trader_id", "instrument", "trade_ts"]
 
 
-def _parse_integer(value):
-    # Parsing through Decimal preserves large integer strings and rejects fractions.
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return pd.NA
-    if (
-        number.is_finite()
-        and -(2**63) <= number < 2**63
-        and number == number.to_integral_value()
-    ):
+class Trade(BaseModel):
+    """A source trade coerced to the types required by the pipeline."""
+
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
+
+    trade_id: int
+    trader_id: str
+    instrument: str
+    notional: int
+    price: FiniteFloat
+    trade_ts: pd.Timestamp
+
+    @field_validator("trade_id", "notional", mode="before")
+    @classmethod
+    def parse_integer(cls, value: object) -> int:
+        """Parse a signed 64-bit integer without rounding or losing precision."""
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation as error:
+            raise ValueError("expected a whole number") from error
+        if (
+            not number.is_finite()
+            or not -(2**63) <= number < 2**63
+            or number != number.to_integral_value()
+        ):
+            raise ValueError("expected a whole number in the signed 64-bit range")
         return int(number)
-    return pd.NA
 
-
-def _parse_identifier(value):
-    if isinstance(value, str) and value.strip():
+    @field_validator("trader_id", "instrument")
+    @classmethod
+    def require_identifier(cls, value: str) -> str:
+        """Reject blank identifiers while keeping their original text."""
+        if not value.strip():
+            raise ValueError("expected a nonblank identifier")
         return value
-    return pd.NA
 
+    @field_validator("price", mode="before")
+    @classmethod
+    def parse_price(cls, value: object) -> float:
+        """Coerce numeric strings before checking that the price is finite."""
+        return float(str(value))
 
-def _parse_price(value):
-    try:
-        number = float(str(value))
-    except ValueError:
-        return pd.NA
-    return number if isfinite(number) else pd.NA
-
-
-def _parse_trade_timestamps(values: pd.Series) -> pd.Series:
-    timestamps = values.map(str, na_action="ignore").astype("string")
-    # Require a date and time so a date-only string cannot become a midnight trade.
-    has_date_and_time = timestamps.str.match(
-        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", na=False
-    )
-    return pd.to_datetime(
-        timestamps.where(has_date_and_time),
-        format="ISO8601",
-        errors="coerce",
-        utc=True,
-    )
+    @field_validator("trade_ts", mode="before")
+    @classmethod
+    def parse_timestamp(cls, value: object) -> pd.Timestamp:
+        """Parse a full date and time into UTC at nanosecond precision."""
+        text = str(value)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", text):
+            raise ValueError("expected an ISO 8601 date and time")
+        timestamp = pd.to_datetime(text, format="ISO8601", errors="coerce", utc=True)
+        if pd.isna(timestamp):
+            raise ValueError("invalid or out-of-range timestamp")
+        return timestamp.as_unit("ns")
 
 
 def run_pipeline(source_df: pd.DataFrame) -> dict:
@@ -87,35 +106,30 @@ def run_pipeline(source_df: pd.DataFrame) -> dict:
 
     # Reset labels so validation and keep-last semantics follow physical row order.
     raw = source_df.loc[:, list(SCHEMA)].reset_index(drop=True)
-    # Construct nullable integers directly to avoid intermediary float inference.
-    typed = pd.DataFrame(
-        {
-            "trade_id": pd.array(
-                [_parse_integer(value) for value in raw["trade_id"]], dtype="Int64"
-            ),
-            "trader_id": raw["trader_id"].map(_parse_identifier),
-            "instrument": raw["instrument"].map(_parse_identifier),
-            "notional": pd.array(
-                [_parse_integer(value) for value in raw["notional"]], dtype="Int64"
-            ),
-            "price": raw["price"].map(_parse_price),
-            "trade_ts": _parse_trade_timestamps(raw["trade_ts"]),
-        }
-    ).astype(SCHEMA)
+    valid_rows = []
+    rejected_positions = []
+    rejection_reasons = []
+    for position, values in enumerate(raw.itertuples(index=False, name=None)):
+        try:
+            trade = Trade.model_validate(dict(zip(SCHEMA, values)))
+        except ValidationError as error:
+            fields = ", ".join(
+                str(issue["loc"][0]) for issue in error.errors(include_input=False)
+            )
+            reason = "Missing or invalid: " + fields
+            LOGGER.warning("Rejected source row %d (%s)", position, reason)
+            rejected_positions.append(position)
+            rejection_reasons.append(reason)
+        else:
+            valid_rows.append(trade.model_dump())
 
-    invalid = typed.isna()
-    rejected_mask = invalid.any(axis=1)
-    rejected = raw.loc[rejected_mask].copy()
+    rejected = raw.iloc[rejected_positions].copy()
     rejected.insert(0, "source_row", rejected.index)
-    reasons = []
-    for position, fields in invalid.loc[rejected_mask].iterrows():
-        reason = "Missing or invalid: " + ", ".join(fields.index[fields])
-        LOGGER.warning("Rejected source row %d (%s)", position, reason)
-        reasons.append(reason)
-    rejected["rejection_reason"] = pd.array(reasons, dtype="string")
+    rejected["rejection_reason"] = pd.array(rejection_reasons, dtype="string")
 
     # Validate first so a malformed later arrival cannot replace a valid one.
-    clean = typed.loc[~rejected_mask].drop_duplicates(subset=KEY, keep="last")
+    typed = pd.DataFrame(valid_rows, columns=list(SCHEMA)).astype(SCHEMA)
+    clean = typed.drop_duplicates(subset=KEY, keep="last")
     return {
         "clean": clean.reset_index(drop=True),
         "rejected": rejected.reset_index(drop=True),

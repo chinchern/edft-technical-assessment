@@ -155,6 +155,8 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
 ## 2. ETL and validation
 
+The Pydantic `Trade` model validates each row and reports which fields failed. For example, `price="unknown"` produces a validation error on `price`. The pipeline logs the row position and failed field, keeps the original row in `rejected`, and continues. pandas builds the output DataFrames and keeps the last valid arrival for each deduplication key.
+
 | Column | Clean dtype |
 | --- | --- |
 | `trade_id`, `notional` | Nullable signed 64-bit integer |
