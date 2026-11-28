@@ -179,11 +179,27 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 - **Insert or update by the trade key.** Put a unique constraint on `(trader_id, instrument, trade_ts)`. Insert a key the first time it appears and update it only if the incoming source sequence is newer. For example, rerunning a batch containing T01’s 08:00 UTC POWER trade leaves one row for that key.
 - **Commit the rows and the batch status together.** If the database connection drops after the commit, the next attempt can check the batch status to see whether the load already succeeded.
 
+For a target table named `loaded_trades` with that unique constraint, run this insert twice. The table still has one row for T01’s 08:00 trade, with a price of `85.20` and source sequence `101`.
+
+```sql
+insert into loaded_trades (trader_id, instrument, trade_ts, price, source_sequence)
+values ('T01', 'POWER_DE_2026', timestamptz '2025-09-01 08:00:00+00', 85.20, 101)
+on conflict (trader_id, instrument, trade_ts) do update
+set price = excluded.price, source_sequence = excluded.source_sequence
+where excluded.source_sequence > loaded_trades.source_sequence;
+```
+
 ### Load retries and error handling
 
 - **Retry temporary failures.** If the database connection times out or a transaction hits a deadlock, retry the same batch in a fresh transaction. For example, wait roughly 1, 2 and 4 seconds between attempts. Add a small random delay so concurrent jobs spread out their retries.
 - **Quarantine permanent row failures.** If the load policy allows partial success, send a row the database permanently rejects to a dead-letter table. Record its batch ID, row ID, error and source location so someone can fix and replay it.
 - **Alert when the load needs attention.** A missing destination column should fail the load and alert the owner immediately. Also alert when retries run out or rejects exceed the agreed threshold. Track attempts, rows loaded, rejects and load time.
+
+| Load event | Example outcome |
+| --- | --- |
+| Batch `2025-09-01` times out | Wait about one second, then retry that batch ID. |
+| The database rejects trade `3002` because its instrument is unknown | If partial loads are allowed, record `2025-09-01`, `3002`, the source file and `unknown instrument` in the dead-letter table. |
+| All attempts time out | Mark the batch as failed and alert the pipeline owner. |
 
 ### Scheduling and monitoring
 
@@ -191,8 +207,17 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 - **Give every run a clear date window.** For example, a September 1 backfill should read the same midnight-to-midnight UTC window as the original run. Use an Airflow pool to limit how many load tasks write to the database at once.
 - **Monitor the data and the job.** Show input rows, rejects, duplicates removed, rows loaded and load time. If the September 1 file misses its expected arrival time, alert the pipeline owner even if no load task has started.
 
+```text
+2025-09-01 run → extract: 7 rows → validate: 7 clean, 0 rejected → load: 7 committed
+```
+
 ### Schema evolution
 
 - **Introduce optional columns in stages.** If the feed adds `venue`, add a nullable `venue` column to the destination first. Then update the Pydantic model and the load mapping to accept it. An older file still loads with `venue = null`, and a new file can load a value such as `"EEX"`.
 - **Test both formats.** Run an older file and a new file through validation and loading. Keep explicit column lists in downstream queries so adding `venue` does not change their output.
 - **Version changes that affect consumers.** If the source renames `instrument` to `product_code`, introduce a new schema version and let consumers migrate during a compatibility period. Keep the original raw files so each batch can be replayed with the right mapping.
+
+| Source record | Value stored in the new `venue` column |
+| --- | --- |
+| Older file with trade `3001` and no `venue` field | `NULL` |
+| Newer file with trade `3008` and `venue="EEX"` | `EEX` |
