@@ -14,6 +14,8 @@ Use Python 3.9 or later. dbt builds Q1 in a local DuckDB file, and the Python te
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+ruff check .
+ruff format --check .
 sqlfluff lint models tests
 dbt build --profiles-dir .
 python -m unittest -v

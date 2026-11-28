@@ -2,5 +2,6 @@ dbt-core==1.10.19
 dbt-duckdb==1.9.6
 duckdb==1.4.5
 pandas==2.3.3
+ruff==0.17.6
 sqlfluff==3.4.2
 sqlfluff-templater-dbt==3.4.2

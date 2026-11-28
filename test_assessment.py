@@ -5,7 +5,6 @@ import pandas as pd
 
 from q2_pipeline import SCHEMA, run_pipeline
 
-
 COLUMNS = list(SCHEMA)
 SAMPLE_CSV = Path(__file__).parent / "seeds" / "raw_trades.csv"
 
@@ -14,7 +13,9 @@ class PipelineTests(unittest.TestCase):
     def test_assessment_sample(self):
         source = pd.read_csv(SAMPLE_CSV, dtype=str)
         result = run_pipeline(source)
-        self.assertEqual(result["stats"], {"rows-in": 7, "rows-rejected": 0, "rows-out": 7})
+        self.assertEqual(
+            result["stats"], {"rows-in": 7, "rows-rejected": 0, "rows-out": 7}
+        )
         self.assertEqual(result["clean"]["trade_id"].tolist(), list(range(3001, 3008)))
         self.assertEqual(result["clean"].dtypes.astype(str).to_dict(), SCHEMA)
         self.assertTrue(result["rejected"].empty)
@@ -33,14 +34,23 @@ class PipelineTests(unittest.TestCase):
         with self.assertLogs("q2_pipeline", level="WARNING") as logs:
             result = run_pipeline(source)
 
-        self.assertEqual(result["stats"], {"rows-in": 5, "rows-rejected": 3, "rows-out": 1})
+        self.assertEqual(
+            result["stats"], {"rows-in": 5, "rows-rejected": 3, "rows-out": 1}
+        )
         self.assertEqual(result["clean"]["trade_id"].tolist(), [2999])
         self.assertEqual(result["clean"]["notional"].tolist(), [9007199254740993])
         self.assertEqual(result["rejected"]["source_row"].tolist(), [2, 3, 4])
-        self.assertEqual(result["rejected"]["notional"].tolist(), ["100.5", 100, "9223372036854775808"])
+        self.assertEqual(
+            result["rejected"]["notional"].tolist(),
+            ["100.5", 100, "9223372036854775808"],
+        )
         self.assertEqual(
             result["rejected"]["rejection_reason"].tolist(),
-            ["Missing or invalid: notional, price", "Missing or invalid: trader_id, trade_ts", "Missing or invalid: notional"],
+            [
+                "Missing or invalid: notional, price",
+                "Missing or invalid: trader_id, trade_ts",
+                "Missing or invalid: notional",
+            ],
         )
         self.assertEqual(len(logs.output), 3)
         pd.testing.assert_frame_equal(source, original)
@@ -58,7 +68,9 @@ class PipelineTests(unittest.TestCase):
         source = pd.read_csv(SAMPLE_CSV, dtype=str, nrows=1)
         source["trade_ts"] = pd.to_datetime(["2025-09-01"])
         result = run_pipeline(source)
-        self.assertEqual(result["clean"]["trade_ts"].tolist(), [pd.Timestamp("2025-09-01", tz="UTC")])
+        self.assertEqual(
+            result["clean"]["trade_ts"].tolist(), [pd.Timestamp("2025-09-01", tz="UTC")]
+        )
 
 
 if __name__ == "__main__":
