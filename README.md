@@ -2,7 +2,7 @@
 
 | Question | Solution |
 | --- | --- |
-| 1. Trade analysis | [dbt trade metrics calculation](models/intermediate/trade_metrics_calculation.sql) |
+| 1. Trade analysis | [dbt trade metrics calculation](models/intermediate/int_trade_metrics.sql) |
 | 2. ETL and validation | [q2_pipeline.py](q2_pipeline.py) |
 | 3. Architecture and observability | [Written answers](#3-architecture-and-observability) |
 
@@ -33,7 +33,7 @@ Call `run_pipeline(source_df)` with your DataFrame to run Q2 independently.
 | --- | --- | --- |
 | Seed | [`raw_trades`](seeds/raw_trades.csv) | Load the seven assessment trade records into DuckDB. |
 | Staging view | [`stg_trades`](models/staging/stg_trades.sql) | Cast identifiers, timestamps, whole-number notionals and fixed-point prices. Test required fields and unique trade IDs. |
-| Calculation view | [`trade_metrics_calculation`](models/intermediate/trade_metrics_calculation.sql) | Compute the duplicate flag, running notional and rank with window functions at one row per trade. |
+| Calculation view | [`int_trade_metrics`](models/intermediate/int_trade_metrics.sql) | Compute the duplicate flag, running notional and rank with window functions at one row per trade. |
 | Fact table | [`fct_trade_metrics`](models/marts/fct_trade_metrics.sql) | Store the calculated metrics for downstream queries. |
 
 `dbt build` runs the seed, models and tests in dependency order. A unit test covers the 60-second boundary, timestamp ties and rank gaps. A data test checks the actual seeded results against the table below. For a production feed, staging would read from an ingestion-managed source table declared with `source()`. The calculation view would continue to reference staging.
@@ -58,7 +58,7 @@ Run this in a SQL cell in the DuckDB UI to profile the calculation on the loaded
 
 ```sql
 explain analyze
-select * from trades.main.trade_metrics_calculation;
+select * from trades.main.int_trade_metrics;
 ```
 
 1. **Measure the full query.** Run `EXPLAIN ANALYZE` on representative data that includes the busiest traders and instruments. The three windows group and sort trades differently. Time each window separately if you need to identify which one dominates. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)

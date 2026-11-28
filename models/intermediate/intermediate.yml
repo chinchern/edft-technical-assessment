@@ -1,12 +1,12 @@
 version: 2
 
 models:
-  - name: trade_metrics_calculation
+  - name: int_trade_metrics
     description: Calculates duplicate flags, running totals and ranks from staged trades.
 
 unit_tests:
   - name: trade_metric_boundaries
-    model: trade_metrics_calculation
+    model: int_trade_metrics
     given:
       - input: ref('stg_trades')
         rows:
