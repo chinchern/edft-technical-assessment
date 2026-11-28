@@ -67,7 +67,9 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
    Read the plan from the bottom up. In the screenshot, DuckDB reads seven trades and runs three `WINDOW` operations. These check for duplicates, calculate running totals and assign ranks. The **4.1 ms** is for the sample run. To find what takes the most time at scale, run the same query on a large dataset with a realistic mix of traders and instruments. Record how long it takes and how many rows it processes. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-2. **Read fewer columns on the first build.** If the source has 30 columns, read the six the query needs. This reduces how much data DuckDB has to read and carry through the window calculations. Store the finished results in the fact table so reports can read them directly.
+2. **Read only the columns used by the trade metrics.** Imagine the production trade file also contains broker notes, a source filename and ingestion metadata. The [staging query](models/staging/stg_trades.sql) selects only `trade_id`, `trader_id`, `instrument`, `notional`, `price` and `trade_ts`. With a columnar source such as Parquet, DuckDB can skip reading unused columns. The first build still processes every trade.
+
+   For example, a report that shows T01’s running total can read `trade_id` and `running_notional` from `fct_trade_metrics` and filter by `trader_id`. The fact table already contains the totals, so each report run reads the saved values.
 
 3. **Check duplicates around the day you’re processing.** Store trades by date so DuckDB can skip older dates. When processing Tuesday, read Tuesday’s trades plus the last 60 seconds of Monday and the first 60 seconds of Wednesday.
 
