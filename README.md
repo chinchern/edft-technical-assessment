@@ -135,9 +135,21 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
 5. **Count trades with the same notional once per value.** Suppose Brent has **100 trades at 500,000**, **200 at 250,000**, and **50 at 100,000**. Sort three rows of counts to assign ranks to all 350 trades. Trades at **250,000** rank **101st** because 100 trades have a higher notional. This saves work when lots of trades share the same values. Keep the counts current and use them to show current ranks for older trades too.
 
-6. **Handle late trades and check the results.** Suppose a Tuesday trade for **10,000** arrives on Wednesday and belongs between T01’s two Tuesday trades. T01’s second original Tuesday trade now shows **380,000**, and Wednesday starts from that corrected total. Recheck duplicate flags within 60 seconds of the late trade and update ranks for its instrument.
+6. **Replace only the affected fact rows.** The production dbt configuration below uses `trade_id` to replace trades that were recalculated and insert new ones. The first run builds the full history. On later runs, an `is_incremental()` branch would read new and corrected trades using a saved ingestion timestamp or source offset, then use Steps 3–5 to produce all affected rows. For example, if a rerun emits trade 3002 again, dbt replaces the row for 3002.
 
-   Run the daily approach and a full rebuild on the same test data. Check that they produce the same results, then compare elapsed time and rows processed to see how much work the daily approach saves.
+   ```sql
+   {{ config(
+       materialized='incremental',
+       incremental_strategy='delete+insert',
+       unique_key='trade_id'
+   ) }}
+   ```
+
+   For example, a Tuesday trade for **10,000** arrives on Wednesday and belongs between T01’s two Tuesday trades. Recalculate T01’s totals from that point forward. The second original Tuesday trade now shows **380,000**, and Wednesday starts from that corrected total. Recheck duplicate flags within 60 seconds and refresh ranks for the affected instrument. If ranks are stored in the fact table, include any older rows whose ranks changed. A source deletion needs an explicit delete because the missing trade ID will be absent from the replacement rows.
+
+   Commit the processed source offset only after the fact and any saved totals or counts are updated successfully. Replaying the same batch should produce the same rows and state. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
+
+   The assessment repo builds the sample as a full table. To validate the proposed daily approach, run it and a full rebuild on the same test data. Check that they produce the same results, then compare elapsed time and rows processed.
 
 ## 2. ETL and validation
 
