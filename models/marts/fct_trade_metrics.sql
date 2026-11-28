@@ -1,31 +1,37 @@
-WITH duplicate_neighbours AS (
-    SELECT
-        trade_id, trader_id, instrument, notional, price, trade_ts,
-        LAG(trade_ts) OVER (duplicate_order) AS previous_ts,
-        LEAD(trade_ts) OVER (duplicate_order) AS next_ts
-    FROM {{ ref('stg_trades') }}
-    WINDOW duplicate_order AS (
-        PARTITION BY trader_id, instrument, notional, price
-        ORDER BY trade_ts, trade_id
+with duplicate_neighbours as (
+    select
+        trade_id,
+        trader_id,
+        instrument,
+        notional,
+        price,
+        trade_ts,
+        lag(trade_ts) over (duplicate_order) as previous_ts,
+        lead(trade_ts) over (duplicate_order) as next_ts
+    from {{ ref('stg_trades') }}
+    window duplicate_order as (
+        partition by trader_id, instrument, notional, price
+        order by trade_ts, trade_id
     )
 )
-SELECT
+
+select
     trade_id,
     trader_id,
     instrument,
     notional,
     price,
     trade_ts,
-    COALESCE(trade_ts - previous_ts <= INTERVAL '60 seconds', FALSE)
-        OR COALESCE(next_ts - trade_ts <= INTERVAL '60 seconds', FALSE)
-        AS is_suspected_dup,
-    SUM(notional) OVER (
-        PARTITION BY trader_id
-        ORDER BY trade_ts, trade_id
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    ) AS running_notional,
-    RANK() OVER (
-        PARTITION BY instrument
-        ORDER BY notional DESC
-    ) AS notional_rank
-FROM duplicate_neighbours
+    coalesce(trade_ts - previous_ts <= INTERVAL '60 seconds', FALSE)
+    or coalesce(next_ts - trade_ts <= INTERVAL '60 seconds', FALSE)
+        as is_suspected_dup,
+    sum(notional) over (
+        partition by trader_id
+        order by trade_ts, trade_id
+        rows between unbounded preceding and current row
+    ) as running_notional,
+    rank() over (
+        partition by instrument
+        order by notional desc
+    ) as notional_rank
+from duplicate_neighbours
