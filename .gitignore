@@ -1,4 +1,6 @@
 .venv/
+.venv-prefect/
+/.prefect-demo/
 __pycache__/
 /target/
 /logs/

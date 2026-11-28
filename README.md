@@ -218,28 +218,56 @@ The database adapter would supply the load function and classify its errors. For
 
 ### 3. What would we use to schedule and monitor it?
 
-- Use **Apache Airflow** to run the three steps in order, inspect failed tasks and backfill a date. Use each run’s data interval to pick the input. [Airflow timetables](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html) · [Airflow backfills](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
-- Track input, rejects, duplicates removed and rows committed. Alert on failed tasks and late or missing files.
+- **Use Prefect.** Its UI shows the task dependencies, status and logs for each run. The demo wraps the Q2 pipeline in three tasks and logs how many trades were read, rejected, superseded and loaded.
+- **Schedule a deployment.** The demo runs daily at **01:00 UTC** and replays the Q1 CSV into a separate DuckDB database. In production, pass a batch date or immutable source reference so an operator can rerun a specific date. [Prefect deployments](https://docs.prefect.io/v3/how-to-guides/deployment_infra/run-flows-in-local-processes)
+- **Alert in Slack.** Configure an automation for the deployment’s failed-run event, with a Slack Webhook block for a channel such as `#data-pipeline-alerts`. Include the run link and batch date in the message so an operator can find the logs. [Prefect notifications](https://docs.prefect.io/v3/how-to-guides/automations/custom-notifications)
 
 ```python
-from datetime import datetime, timezone
-
-from airflow.sdk import CronDataIntervalTimetable, dag
-
-
-@dag(
-    schedule=CronDataIntervalTimetable("0 0 * * *", timezone="UTC"),
-    start_date=datetime(2025, 9, 1, tzinfo=timezone.utc),
-    catchup=False,
-)
-def daily_trades():
-    load(validate(extract()))  # Application tasks defined with @task.
-
-
-daily_trades()
+@flow(name="daily-trade-etl")
+def daily_trade_etl():
+    source = extract.submit()
+    clean = validate.submit(source)
+    load.submit(clean).result()
 ```
 
-For September 1, `extract` reads that day’s UTC interval and passes a file reference to `validate`. With the sample data, `load` commits seven rows. The same interval applies to a September 1 backfill.
+**Run graph and logs.** The arrows show `extract → validate → load`. This run logged seven clean rows, zero rejects and seven loaded rows.
+
+[![Prefect run graph and logs for the three ETL tasks](docs/prefect-run.png)](docs/prefect-run.png)
+
+**Daily schedule.** The deployment shows the 01:00 UTC schedule and its next scheduled run.
+
+[![Prefect deployment with a daily 01:00 schedule and a completed run](docs/prefect-schedule.png)](docs/prefect-schedule.png)
+
+**Slack failure alert.** The screenshot shows a disabled example rule with a placeholder webhook. To use it, save an incoming webhook for your real Slack channel in a Prefect Slack Webhook block, then configure a failed-run automation to send a notification through that block.
+
+[![Disabled Prefect automation configured with a Slack webhook action](docs/prefect-slack-alert.png)](docs/prefect-slack-alert.png)
+
+<details>
+<summary>Run the Prefect demo locally</summary>
+
+From the repo root, create an environment and start the local server.
+
+```sh
+python3 -m venv .venv-prefect
+source .venv-prefect/bin/activate
+python -m pip install -r requirements-prefect.txt
+mkdir -p .prefect-demo/home
+PREFECT_HOME="$PWD/.prefect-demo/home" prefect server start --host 127.0.0.1
+```
+
+In a second terminal in the repo root, start the deployment runner.
+
+```sh
+source .venv-prefect/bin/activate
+export PREFECT_HOME="$PWD/.prefect-demo/home"
+export PREFECT_API_URL=http://127.0.0.1:4200/api
+export PREFECT_LOGGING_EXTRA_LOGGERS=q2_pipeline
+python prefect_flow.py
+```
+
+Open the [Prefect UI](http://127.0.0.1:4200/), select **Deployments → daily-utc → Run**, and open the run to see the graph and logs. Keep both processes running for the schedule to execute. The full flow is in [prefect_flow.py](prefect_flow.py).
+
+</details>
 
 ### 4. How would we add a column safely?
 
