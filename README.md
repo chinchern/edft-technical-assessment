@@ -53,9 +53,17 @@ The running total includes every input trade and uses `trade_id` to break timest
 
 ### Scaling to 500 million rows
 
-Start with `EXPLAIN ANALYZE` on representative data. Measure the window sorts and check for skew, especially large instruments and active traders. Keep the intermediate projection narrow, allow sufficient temporary disk for spilling, and write results to a table or files to avoid an extra global sort or transfer to a Python process. The three window specifications have different partition and ordering keys, so benchmark each before paying for physical clustering or maintaining auxiliary tables. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
+1. **Measure the full query.** Run `EXPLAIN ANALYZE` on representative data that includes the busiest traders and instruments. The three windows group and sort trades differently. Time each window separately if you need to identify which one dominates. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-For recurring daily output, evaluate the duplicate window with a 60-second overlap on both sides of the day and trim the output after that calculation. Seed each trader's running total with the sum before the day, and recompute affected totals and duplicate flags when late data changes history. Preserve instrument-wide ranks by computing from the full instrument population or, if there are many ties, maintaining counts per instrument and notional. The rank then equals one plus the count of trades with strictly higher notional. New trades can change historical ranks, so join to that rank lookup at read time or refresh ranks for affected instruments.
+2. **Reduce the cost of sorting.** Read only the six trade columns the query needs. Give DuckDB enough temporary disk space for sorts that exceed memory, and write the result directly to the fact table. Add a final sort only if a consumer needs ordered output. Use the timings from step 1 to decide whether clustering or a lookup table is worth maintaining.
+
+3. **Check daily duplicates across midnight.** For a daily refresh, read the day plus 60 seconds on either side. Matching trades at 23:59:45 and 00:00:15 are only 30 seconds apart. Calculate the flags first, then keep the rows for the requested day. Finalising the last minute requires the following minute of feed data.
+
+4. **Carry forward each trader’s balance.** Store each trader’s cumulative notional at the end of the previous day. Add today’s running sum to that opening value. For example, if T01 closed at 300,000 and their first trade today is 50,000, that row shows 350,000.
+
+5. **Rank against the full instrument history.** A new trade’s rank is one plus the number of trades in that instrument with a strictly higher notional. If many trades share the same notional, maintain counts by instrument and notional and sum the counts above each value. Joining this lookup when reading the fact table gives historical rows the current ranks.
+
+6. **Reconcile late or corrected trades.** Recheck duplicate flags within 60 seconds of the affected timestamps, update running totals from the affected point forward for each affected trader, and refresh ranks for each affected instrument. Compare the incremental output with a full calculation over a representative test dataset before adopting the daily approach.
 
 ## 2. ETL and validation
 
