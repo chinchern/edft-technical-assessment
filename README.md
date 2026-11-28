@@ -155,8 +155,6 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
 
 ## 2. ETL and validation
 
-The Pydantic `Trade` model validates each row and reports which fields failed. For example, `price="unknown"` produces a validation error on `price`. The pipeline logs the row position and failed field, keeps the original row in `rejected`, and continues. pandas builds the output DataFrames and keeps the last valid arrival for each deduplication key.
-
 | Column | Clean dtype |
 | --- | --- |
 | `trade_id`, `notional` | Nullable signed 64-bit integer |
@@ -164,11 +162,14 @@ The Pydantic `Trade` model validates each row and reports which fields failed. F
 | `price` | Nullable 64-bit float |
 | `trade_ts` | UTC timestamp at nanosecond resolution |
 
-All six fields are required. Missing or repeated column names fail the batch. Additional columns are ignored by the transformation. Trader IDs and instruments must be nonblank strings. Numeric strings are accepted, integer fields require whole values within the signed 64-bit range, and prices must be finite. This exercise uses a float for price in the DataFrame. For a trading pipeline with exact price arithmetic, use a contractually defined decimal precision and scale end to end. The timestamp parser requires a full ISO 8601 calendar date and time (at least hours and minutes), treats naive timestamps as UTC, and converts timestamps with offsets to UTC.
+### Key decisions
 
-Row-level failures go to `rejected` with the original values of the six fields, a zero-based source position and a reason. The pipeline logs each failed row once by position and invalid column names. Among valid rows, the last physical occurrence of each `(trader_id, instrument, trade_ts)` wins. The DataFrame's index labels play no role in arrival order. Survivors keep their relative source order.
-
-The sample returns all seven rows with `rows-in=7`, `rows-rejected=0` and `rows-out=7`, since each sample trade has a distinct ETL key. The counts distinguish validation failures from valid rows superseded by a later arrival. The latter count is `rows-in - rows-rejected - rows-out`.
+- **Check the batch’s columns first.** A missing `price` column or two columns named `price` raise a `ValueError`. An extra column such as `source_filename` is ignored.
+- **Use Pydantic to validate each trade.** The `Trade` model accepts `notional="150000"` as the integer `150000` and rejects `notional="150000.5"` because the field requires a whole number. Identifiers must be nonblank strings, and prices must be finite. The sample uses a float for price. A feed that requires exact price arithmetic would use a fixed decimal precision and scale.
+- **Convert timestamps to UTC before matching rows.** For example, `2025-09-01T09:00:00+01:00` and `2025-09-01 08:00:00` both become `08:00 UTC`. A date by itself is rejected because the deduplication key needs a time.
+- **Log and keep the original rejected row.** If the third row has `price="unknown"`, the log identifies source row `2` and the `price` field. The `rejected` DataFrame keeps the original six values, the zero-based source position and the rejection reason.
+- **Keep the last valid arrival.** If two valid rows share the same trader, instrument and UTC timestamp, the one that appears later in the input wins, even if its trade ID or DataFrame index is lower. A third row with the same key and an invalid price is rejected, so the second row remains in `clean`.
+- **Count rejects and deduplication separately.** With those three arrivals, the pipeline returns `rows-in=3`, `rows-rejected=1` and `rows-out=1`. The remaining row was valid and superseded. The seven Q1 trades have distinct ETL keys, so the sample returns all seven with zero rejects.
 
 ## 3. Architecture and observability
 
