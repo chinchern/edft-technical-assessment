@@ -466,8 +466,25 @@ Open the [Prefect UI](http://127.0.0.1:4200/), select **Deployments → daily-ut
 
 ### 4. How would we add a column safely?
 
-- For a new optional field such as `venue`, add a nullable destination column first. Then update validation, the list of retained input columns and the load mapping.
-- Test one old file and one new file. For a breaking change such as renaming `instrument`, version the schema and give consumers time to migrate.
+Suppose the trade feed adds an optional `venue` field. **Old files should still load. New files should keep the venue when they supply it.**
+
+| Source record | Expected `venue` in the table |
+| --- | --- |
+| Trade 3001 from an older file with no `venue` | `NULL` |
+| Trade 3008 from a newer file with `venue="EEX"` | `EEX` |
+
+**If Q2 writes to a typed table**
+
+1. Add a nullable `venue` column to the existing database table first.
+2. Update Q2 to accept and retain `venue` when present. Map missing values to `NULL` when loading.
+3. Load an old file and a new file to check the two expected results above.
+
+<details>
+<summary>Show the database and Pydantic changes</summary>
+
+```sql
+alter table loaded_trades add column if not exists venue varchar;
+```
 
 ```python
 from typing import Optional
@@ -479,9 +496,17 @@ class TradeV2(Trade):
     venue: Optional[str] = None
 ```
 
-With the same six trade fields, an older row without `venue` loads as SQL `NULL`. A newer row with `venue="EEX"` stores `EEX`.
+</details>
 
-**Another option is to land the raw record as JSON.** Keep the original payload and extract named, typed columns in staging. A new source field can land in the JSON immediately. Add it to the staging schema once downstream users need it and validate the field when you expose it. The raw payload also lets you backfill it later.
+**If the source lands as raw JSON**
+
+1. Save each record in a `payload` column. A new JSON key like `venue` fits in the existing raw table.
+2. Extract `venue` in staging when a report or downstream model needs it. An older JSON record with no `venue` gives `NULL`.
+
+![DuckDB query output showing the raw JSON, extracted trade ID and optional venue](docs/duckdb-json-staging.png)
+
+<details>
+<summary>Show the DuckDB staging query</summary>
 
 ```sql
 with raw_trades (payload) as (
@@ -497,6 +522,8 @@ from raw_trades
 order by trade_id;
 ```
 
-The result shows the raw payload alongside the extracted `trade_id` and `venue`. The older trade has `NULL` for `venue`. Keep the staged column list explicit so other new JSON keys stay in the raw payload until you choose to expose them. [DuckDB JSON functions](https://duckdb.org/docs/current/data/json/json_functions)
+[DuckDB JSON functions](https://duckdb.org/docs/current/data/json/json_functions)
 
-![DuckDB query output showing the raw JSON, extracted trade ID and optional venue](docs/duckdb-json-staging.png)
+</details>
+
+**If a required field changes**, treat it as a new schema version. For example, if the source renames `instrument` to `product_code`, update staging to accept both versions during the changeover so reports can keep using `instrument`.
