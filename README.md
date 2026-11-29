@@ -322,8 +322,24 @@ The query returns **350,000** and **370,000**. A trader making their first trade
 
 ### 1. How can we rerun a date without creating duplicates?
 
-- Save the input file or feed offsets and the original arrival sequence. Replay that same input on a rerun.
-- Give the destination a unique key on `(trader_id, instrument, trade_ts)`. Insert a new key and update an existing one only when the incoming sequence is newer. Commit the trade rows and batch status in the same transaction.
+**Rerunning the same batch should leave the database in the same state.** Use the same trade key as Q2: `(trader_id, instrument, trade_ts)`.
+
+1. **Read the same input on a rerun.** Keep the original file or feed offsets and the source arrival sequence. Q2 uses that order to pick the last valid row for each key.
+2. **Insert or update using the trade key.** Put a unique constraint on the key in the database. Insert a new key, or update an existing row only if the incoming source sequence is higher.
+3. **Commit the rows and the batch status together.** If the connection drops during the load, the next attempt can check whether the batch was committed before retrying.
+
+For example, these three loads all contain T01’s POWER trade at **08:00 UTC on September 1**.
+
+| Load | Incoming sequence | Incoming price | Result in the database |
+| --- | ---: | ---: | --- |
+| First run | 101 | 85.20 | One row at 85.20 |
+| Same batch rerun | 101 | 85.20 | One row at 85.20 |
+| Later correction | 102 | 86.20 | One row at 86.20 |
+
+<details>
+<summary>Show the SQL upsert</summary>
+
+The `loaded_trades` table has a unique constraint on `(trader_id, instrument, trade_ts)`.
 
 ```sql
 insert into loaded_trades (trader_id, instrument, trade_ts, price, source_sequence)
@@ -333,7 +349,7 @@ set price = excluded.price, source_sequence = excluded.source_sequence
 where excluded.source_sequence > loaded_trades.source_sequence;
 ```
 
-Run the insert twice. T01’s 08:00 trade still occupies one row. If sequence 102 arrives with a new price, it updates that row.
+</details>
 
 ### 2. What happens when the database load fails?
 
