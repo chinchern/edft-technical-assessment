@@ -149,7 +149,22 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
    ) }}
    ```
 
-   For example, a Tuesday trade for **10,000** arrives on Wednesday and belongs between T01’s two Tuesday trades. Recalculate T01’s totals from that point forward. The second original Tuesday trade now shows **380,000**, and Wednesday starts from that corrected total. Recheck duplicate flags within 60 seconds and refresh ranks for the affected instrument. If ranks are stored in the fact table, include any older rows whose ranks changed. A source deletion needs an explicit delete because the missing trade ID will be absent from the replacement rows.
+   **Before the late trade.** T01 started Tuesday with Monday’s closing total of **300,000**.
+
+   | Trade ID | Tuesday trade time | Notional | Running total |
+   | ---: | --- | ---: | ---: |
+   | 1 | 09:00 | 50,000 | 350,000 |
+   | 2 | 10:00 | 20,000 | 370,000 |
+
+   **After the late trade.** Trade 3 arrives on Wednesday, but its trade time is Tuesday at **09:30**.
+
+   | Trade ID | Tuesday trade time | Notional | Corrected running total | What dbt writes for the running-total update |
+   | ---: | --- | ---: | ---: | --- |
+   | 1 | 09:00 | 50,000 | 350,000 | — |
+   | 3 | 09:30 | 10,000 | 360,000 | Insert the new row |
+   | 2 | 10:00 | 20,000 | 380,000 | Delete the old row and insert the corrected row |
+
+   Wednesday starts at **380,000**. If Wednesday’s trades were already loaded, recalculate their totals too. Recheck duplicate flags for matching trades within 60 seconds of the late trade and refresh ranks for its instrument. Include any older rows whose stored rank changed. If the source deletes a trade, explicitly delete its saved row because its ID is absent from the replacement rows.
 
    Commit the processed source offset only after the fact and any saved totals or counts are updated successfully. Replaying the same batch should produce the same rows and state. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
 
