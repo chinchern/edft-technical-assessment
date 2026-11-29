@@ -358,13 +358,13 @@ where excluded.source_sequence > loaded_trades.source_sequence;
 - **The whole batch is blocked.** If the destination is missing a required column, stop and alert the owner immediately. Also alert if the retries run out or too many rows fail validation.
 
 <details>
-<summary>Show the retry code</summary>
+<summary>Show the retry code and transaction example</summary>
 
 ```python
 from random import uniform
 from time import sleep
 
-batch_id = "2025-09-01"
+batch_id = "B101"
 for delay in (0, 1, 2, 4):
     if delay:
         sleep(delay + uniform(0, 0.25))
@@ -382,6 +382,32 @@ else:
 ```
 
 The database adapter supplies the load function and classifies its errors.
+
+**Save the trades and the batch record together.** Batch `B101` contains seven staged trades. The simplified load below shows both writes inside one transaction.
+
+```sql
+begin;
+
+insert into loaded_trades (trade_id, price)
+select trade_id, price
+from staged_trades
+where batch_id = 'B101';
+
+insert into processed_batches (batch_id) values ('B101');
+
+commit;
+```
+
+If the connection drops before the commit, the database rolls back the partial writes. If it drops after the commit, all seven trades and the batch record are already saved. The retry checks the batch record before attempting the load again.
+
+```sql
+select 1 from processed_batches where batch_id = 'B101';
+```
+
+- **A row comes back.** Skip the batch because it already committed.
+- **No row comes back.** Retry all seven trades in a fresh transaction.
+
+Set `batch_id` as the primary key of `processed_batches` so only one attempt can commit the same batch record.
 
 </details>
 
