@@ -1,5 +1,7 @@
 # Senior Data Engineer Technical Assessment
 
+[Original assessment questions (PDF)](docs/assessment-questions.pdf)
+
 | Question | Solution |
 | --- | --- |
 | 1. Trade analysis | [dbt trade metrics calculation](models/intermediate/int_trade_metrics.sql) |
@@ -295,10 +297,13 @@ with raw_trades (payload) as (
         (json '{"trade_id": 3008, "venue": "EEX"}')
 )
 select
+    payload as raw_json,
     cast(json_extract_string(payload, '$.trade_id') as bigint) as trade_id,
     json_extract_string(payload, '$.venue') as venue
 from raw_trades
 order by trade_id;
 ```
 
-Staging returns `(3001, NULL)` and `(3008, 'EEX')`. Keep the staged column list explicit so other new JSON keys stay in the raw payload until you choose to expose them. [DuckDB JSON functions](https://duckdb.org/docs/current/data/json/json_functions)
+The result shows the raw payload alongside the extracted `trade_id` and `venue`. The older trade has `NULL` for `venue`. Keep the staged column list explicit so other new JSON keys stay in the raw payload until you choose to expose them. [DuckDB JSON functions](https://duckdb.org/docs/current/data/json/json_functions)
+
+![DuckDB query output showing the raw JSON, extracted trade ID and optional venue](docs/duckdb-json-staging.png)

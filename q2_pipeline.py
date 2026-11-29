@@ -80,6 +80,49 @@ class Trade(BaseModel):
         return timestamp.as_unit("ns")
 
 
+def _prepare_source(source_df: pd.DataFrame) -> pd.DataFrame:
+    """Select required columns and assign positions in arrival order."""
+    if not source_df.columns.is_unique:
+        raise ValueError("Source column names must be unique")
+    missing = [column for column in SCHEMA if column not in source_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+
+    return source_df.loc[:, list(SCHEMA)].reset_index(drop=True)
+
+
+def _validate_rows(source: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Coerce rows with Pydantic and preserve raw values for each reject."""
+    valid_rows = []
+    rejected_positions = []
+    rejection_reasons = []
+    for position, values in enumerate(source.itertuples(index=False, name=None)):
+        try:
+            trade = Trade.model_validate(dict(zip(SCHEMA, values)))
+        except ValidationError as error:
+            fields = ", ".join(
+                str(issue["loc"][0]) for issue in error.errors(include_input=False)
+            )
+            reason = "Missing or invalid: " + fields
+            LOGGER.warning("Rejected source row %d (%s)", position, reason)
+            rejected_positions.append(position)
+            rejection_reasons.append(reason)
+        else:
+            valid_rows.append(trade.model_dump())
+
+    rejected = source.iloc[rejected_positions].copy()
+    rejected.insert(0, "source_row", rejected.index)
+    rejected["rejection_reason"] = pd.array(rejection_reasons, dtype="string")
+
+    valid = pd.DataFrame(valid_rows, columns=list(SCHEMA)).astype(SCHEMA)
+    return valid, rejected.reset_index(drop=True)
+
+
+def _keep_last_arrival(valid: pd.DataFrame) -> pd.DataFrame:
+    """Keep the last valid row for each trader, instrument and timestamp."""
+    return valid.drop_duplicates(subset=KEY, keep="last").reset_index(drop=True)
+
+
 def run_pipeline(source_df: pd.DataFrame) -> dict:
     """Validate, coerce, and deduplicate one batch of trade data.
 
@@ -98,43 +141,16 @@ def run_pipeline(source_df: pd.DataFrame) -> dict:
     Raises:
         ValueError: A required column is missing or a column name appears twice.
     """
-    if not source_df.columns.is_unique:
-        raise ValueError("Source column names must be unique")
-    missing = [column for column in SCHEMA if column not in source_df.columns]
-    if missing:
-        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+    source = _prepare_source(source_df)
+    valid, rejected = _validate_rows(source)
+    # A malformed later arrival cannot replace an earlier valid trade.
+    clean = _keep_last_arrival(valid)
 
-    # Reset labels so validation and keep-last semantics follow physical row order.
-    raw = source_df.loc[:, list(SCHEMA)].reset_index(drop=True)
-    valid_rows = []
-    rejected_positions = []
-    rejection_reasons = []
-    for position, values in enumerate(raw.itertuples(index=False, name=None)):
-        try:
-            trade = Trade.model_validate(dict(zip(SCHEMA, values)))
-        except ValidationError as error:
-            fields = ", ".join(
-                str(issue["loc"][0]) for issue in error.errors(include_input=False)
-            )
-            reason = "Missing or invalid: " + fields
-            LOGGER.warning("Rejected source row %d (%s)", position, reason)
-            rejected_positions.append(position)
-            rejection_reasons.append(reason)
-        else:
-            valid_rows.append(trade.model_dump())
-
-    rejected = raw.iloc[rejected_positions].copy()
-    rejected.insert(0, "source_row", rejected.index)
-    rejected["rejection_reason"] = pd.array(rejection_reasons, dtype="string")
-
-    # Validate first so a malformed later arrival cannot replace a valid one.
-    typed = pd.DataFrame(valid_rows, columns=list(SCHEMA)).astype(SCHEMA)
-    clean = typed.drop_duplicates(subset=KEY, keep="last")
     return {
-        "clean": clean.reset_index(drop=True),
-        "rejected": rejected.reset_index(drop=True),
+        "clean": clean,
+        "rejected": rejected,
         "stats": {
-            "rows-in": len(raw),
+            "rows-in": len(source),
             "rows-rejected": len(rejected),
             "rows-out": len(clean),
         },
