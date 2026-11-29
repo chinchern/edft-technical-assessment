@@ -353,8 +353,12 @@ where excluded.source_sequence > loaded_trades.source_sequence;
 
 ### 2. What happens when the database load fails?
 
-- Retry timeouts and deadlocks with increasing delays and a little random jitter. Each retry uses the same batch ID and a fresh transaction.
-- If partial loads are allowed, put permanently rejected rows in a dead-letter table with their batch ID, source row and error. Alert when retries run out, the reject threshold is exceeded, or a permanent batch error occurs.
+- **The database is briefly unavailable.** If the connection times out while loading seven trades, try the same batch again in a fresh transaction. Wait about **1, 2, then 4 seconds** before the three retries. Add a small random delay so jobs that fail together spread out their retries. Reuse the batch ID so a retry can check whether the earlier attempt committed.
+- **One trade has a permanent error.** If trade 3002 has an unknown instrument and the load allows partial success, save it in a **dead-letter table** with its batch ID, source row and error. Load the other six trades. Someone can fix and replay 3002 later.
+- **The whole batch is blocked.** If the destination is missing a required column, stop and alert the owner immediately. Also alert if the retries run out or too many rows fail validation.
+
+<details>
+<summary>Show the retry code</summary>
 
 ```python
 from random import uniform
@@ -377,7 +381,9 @@ else:
     raise RuntimeError(f"Retries exhausted for {batch_id}")
 ```
 
-The database adapter would supply the load function and classify its errors. For example, a timeout retries the batch after about one second. A missing destination column alerts the owner immediately.
+The database adapter supplies the load function and classifies its errors.
+
+</details>
 
 ### 3. What would we use to schedule and monitor it?
 
