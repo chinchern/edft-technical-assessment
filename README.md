@@ -58,127 +58,153 @@ The running total includes every input trade and uses `trade_id` to break timest
 
 ### Scaling to 500 million rows
 
-Suppose the warehouse holds **500 million historical trades** and receives **100,000 new trades a day**. The first build calculates metrics for the full history. On later days, use the new trades and saved results to avoid rebuilding the full history each time.
+**Build the full table once. On later runs, recalculate only the traders and instruments that changed.** If T01 sends the only new trade today, DuckDB can skip the running totals for everyone else. Use `trade_id` as the dbt key so recalculated rows replace the saved versions.
 
-1. **See what the query does.** After running `dbt build`, paste this into a SQL cell in the DuckDB UI.
+#### 1. Measure the existing query
 
-   ```sql
-   explain analyze
-   select * from trades.main.int_trade_metrics;
-   ```
+After `dbt build`, run this in the DuckDB UI. The seven-row example shows the three window operations. At scale, measure elapsed time and rows processed on realistic data before and after the change.
 
-   <img width="1700" height="1058" alt="DuckDB EXPLAIN ANALYZE output for int_trade_metrics" src="https://github.com/user-attachments/assets/5cfea961-4877-45bf-80b1-e8deafe945b4" />
+```sql
+explain analyze
+select * from trades.main.int_trade_metrics;
+```
 
-   Read the plan from the bottom up. In the screenshot, DuckDB reads seven trades and runs three `WINDOW` operations. These check for duplicates, calculate running totals and assign ranks. The **4.1 ms** is for the sample run. To find what takes the most time at scale, run the same query on a large dataset with a realistic mix of traders and instruments. Record how long it takes and how many rows it processes. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
+<img width="1700" height="1058" alt="DuckDB EXPLAIN ANALYZE output for int_trade_metrics" src="https://github.com/user-attachments/assets/5cfea961-4877-45bf-80b1-e8deafe945b4" />
 
-2. **Read only the columns used by the trade metrics.** Imagine the production trade file also contains broker notes, a source filename and ingestion metadata. The [staging query](models/staging/stg_trades.sql) selects only `trade_id`, `trader_id`, `instrument`, `notional`, `price` and `trade_ts`. With a columnar source such as Parquet, DuckDB can skip reading unused columns. The first build still processes every trade.
+Keep the six input columns selected in `stg_trades`. For a columnar source such as Parquet, DuckDB can skip unused columns such as broker notes. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-   For example, a report that shows T01’s running total can read `trade_id` and `running_notional` from `fct_trade_metrics` and filter by `trader_id`. The fact table already contains the totals, so each report run reads the saved values.
+#### 2. Recalculate the groups that changed
 
-3. **Check duplicates around the day you’re processing.** Store trades by date so DuckDB can skip older dates. When processing Tuesday, read Tuesday’s trades plus the last 60 seconds of Monday and the first 60 seconds of Wednesday.
+| Metric | Which rows to read and recalculate | Example |
+| --- | --- | --- |
+| Duplicate flags and running totals | Read all trades for each trader in the new batch. | If only T01 has a new trade, rerun these two windows for T01. An older T01 trade can have a new flag or total. |
+| Instrument rank | Read all trades for each instrument in the new batch. | If a new POWER trade arrives, rerank all POWER trades. GAS ranks follow their own instrument group. |
 
-   For example, matching trades at Monday **23:59:45** and Tuesday **00:00:15** are 30 seconds apart. Use both trades to flag the duplicate, then keep Tuesday’s rows for Tuesday’s output.
+Use a reliable arrival field or batch ID to find new trades. A trade executed Tuesday may arrive Wednesday. The arrival field finds it on Wednesday, and `trade_ts` puts it in the right place in Tuesday’s running total.
 
-   Run this in the DuckDB UI after `dbt build`. It uses September 1, the day in the CSV. The first filter keeps the extra minute on each side. The final filter runs after the neighbour check and returns only the target day.
+#### 3. Save the results with dbt
 
-   ```sql
-   with neighbours as (
-       select
-           trade_id,
-           trade_ts,
-           lag(trade_ts) over (matching_trades) as previous_ts,
-           lead(trade_ts) over (matching_trades) as next_ts
-       from trades.main.stg_trades
-       where trade_ts >= timestamp '2025-09-01 00:00:00' - interval '60 seconds'
-           and trade_ts < timestamp '2025-09-02 00:00:00' + interval '60 seconds'
-       window matching_trades as (
-           partition by trader_id, instrument, notional, price
-           order by trade_ts, trade_id
-       )
-   )
-   select
-       trade_id,
-       coalesce(trade_ts - previous_ts <= interval '60 seconds', false)
-       or coalesce(next_ts - trade_ts <= interval '60 seconds', false)
-           as is_suspected_dup
-   from neighbours
-   where trade_ts >= timestamp '2025-09-01 00:00:00'
-       and trade_ts < timestamp '2025-09-02 00:00:00'
-   order by trade_id;
-   ```
+Here’s the running-total part as an example incremental dbt model. On the first build, `is_incremental()` is false and dbt uses every staged trade. On later runs, pass the IDs from the new batch. Those IDs identify the traders whose **full history** the window needs.
 
-   The sample flags trades **3001, 3002, 3003 and 3005**.
+```sql
+{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='trade_id') }}
 
-4. **Start each trader’s total from yesterday’s close.** If T01 ended Monday at **300,000** and traded **50,000** and **20,000** on Tuesday, the two Tuesday rows show **350,000** and **370,000**. Save **370,000** for Wednesday. This lets you sort and sum Tuesday’s trades using one saved number for T01.
+select
+    trade_id,
+    trader_id,
+    trade_ts,
+    sum(notional) over (
+        partition by trader_id
+        order by trade_ts, trade_id
+        rows between unbounded preceding and current row
+    ) as running_notional
+from {{ ref('stg_trades') }}
+{% if is_incremental() %}
+where trader_id in (
+    select trader_id
+    from {{ ref('stg_trades') }}
+    where trade_id in ({{ var('new_trade_ids') | join(', ') }})
+)
+{% endif %}
+```
 
-   Paste this example into a new DuckDB SQL cell. The two `values` blocks stand for the saved balances and Tuesday’s incoming trades.
+For example, save the above as `models/intermediate/int_running_notional.sql` and build it against the initial trades. Add trade 3 to the source behind staging, then run `dbt run --profiles-dir . --select int_running_notional --vars '{new_trade_ids: [3]}'`. In production the ingestion job would supply the batch ID or offset.
 
-   ```sql
-   with opening_balances (trader_id, closing_notional) as (
-       values ('T01', 300000)
-   ),
-   new_trades (trade_id, trader_id, trade_ts, notional) as (
-       values
-           (1, 'T01', timestamp '2025-09-02 09:00:00', 50000),
-           (2, 'T01', timestamp '2025-09-02 10:00:00', 20000)
-   )
-   select
-       t.trade_id,
-       t.notional,
-       coalesce(b.closing_notional, 0) + sum(t.notional) over (
-           partition by t.trader_id
-           order by t.trade_ts, t.trade_id
-           rows between unbounded preceding and current row
-       ) as running_notional
-   from new_trades as t
-   left join opening_balances as b on t.trader_id = b.trader_id
-   order by t.trade_id;
-   ```
+Apply the same filter-by-trader pattern to duplicate flags and filter by instrument for ranks. Join the results by `trade_id` when building the fact table. For an incremental fact table, collect the IDs returned by any metric update and join to the current values of all three metrics before writing those fact rows. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
 
-   The query returns **350,000** and **370,000**. A trader making their first trade starts at zero.
+**Example.** T01 starts Tuesday at **300,000**. On Wednesday, trade 3 arrives with a Tuesday trade time of **09:30**.
 
-5. **Count trades with the same notional once per value.** Suppose Brent has **100 trades at 500,000**, **200 at 250,000**, and **50 at 100,000**. Sort three rows of counts to assign ranks to all 350 trades. Trades at **250,000** rank **101st** because 100 trades have a higher notional. This saves work when lots of trades share the same values. Keep the counts current and use them to show current ranks for older trades too.
+| trade_id | Tuesday trade time | Notional | Running total before | Running total after |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | 09:00 | 50,000 | 350,000 | 350,000 |
+| 3 | 09:30 | 10,000 | — | 360,000 |
+| 2 | 10:00 | 20,000 | 370,000 | 380,000 |
 
-6. **Replace only the affected fact rows.** The production dbt configuration below uses `trade_id` to replace trades that were recalculated and insert new ones. The first run builds the full history. On later runs, an `is_incremental()` branch would read new and corrected trades using a saved ingestion timestamp or source offset, then use Steps 3–5 to produce all affected rows. For example, if a rerun emits trade 3002 again, dbt replaces the row for 3002.
+For the running-total model, dbt replaces T01’s existing rows and inserts trade 3. This simple version may rewrite some T01 rows whose values stayed the same. Wednesday starts at **380,000**. If a trade is corrected or deleted, use the old and new trader or instrument keys to find affected groups and explicitly remove any deleted IDs from the destination.
 
-   ```sql
-   {{ config(
-       materialized='incremental',
-       incremental_strategy='delete+insert',
-       unique_key='trade_id'
-   ) }}
-   ```
+<details>
+<summary>Full fact-table example and further optimisations</summary>
 
-   **Example.** T01 starts Tuesday at **300,000**. On Wednesday, a **10,000** trade arrives with a Tuesday trade time of **09:30**.
+**Full fact-table rows before the late trade.** Monday’s opening contribution came from one POWER trade worth **300,000**, which ranks first for the instrument.
 
-   | trade_id | Tuesday time | Running total before | Running total after | dbt action |
-   | ---: | --- | ---: | ---: | --- |
-   | 1 | 09:00 | 350,000 | 350,000 | Skip |
-   | 3 | 09:30 | — | 360,000 | Insert |
-   | 2 | 10:00 | 370,000 | 380,000 | Replace |
+| trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
+| ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
+| 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
+| 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 370000 | 3 |
 
-   The incremental query returns IDs **3** and **2**. dbt deletes the saved row for trade 2, then inserts both rows.
+**Full fact-table rows after the late trade.**
 
-   **Full fact-table rows before the late trade.** Monday’s opening contribution came from one POWER trade worth **300,000**, which ranks first for the instrument.
+| trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
+| ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
+| 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
+| 3 | T01 | POWER_DE_2026 | 10000 | 85.25 | 2025-09-02 09:30:00 | false | 360000 | 4 |
+| 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 380000 | 3 |
 
-   | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
-   | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
-   | 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
-   | 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 370000 | 3 |
+If recalculating the affected groups is still slow, narrow the duplicate scan to the affected timestamps plus 60 seconds on either side. Save closing totals for each trader so daily running totals can start from the previous day. If an instrument has many trades with the same notional, rank using counts per notional value. Compare any incremental version with a full rebuild on the same data before adopting it.
 
-   **Full fact-table rows after the late trade.**
+**Duplicate-check SQL**
 
-   | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
-   | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
-   | 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
-   | 3 | T01 | POWER_DE_2026 | 10000 | 85.25 | 2025-09-02 09:30:00 | false | 360000 | 4 |
-   | 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 380000 | 3 |
+For example, matching trades at Monday **23:59:45** and Tuesday **00:00:15** are 30 seconds apart. Use both trades to flag the duplicate, then keep Tuesday’s rows for Tuesday’s output.
 
-   Wednesday starts at **380,000**. If Wednesday’s trades were already loaded, recalculate their totals too. Recheck duplicate flags for matching trades within 60 seconds of the late trade and refresh ranks for its instrument. Include any older rows whose stored rank changed. If the source deletes a trade, explicitly delete its saved row because its ID is absent from the replacement rows.
+Run this in the DuckDB UI after `dbt build`. It uses September 1, the day in the CSV. The first filter keeps the extra minute on each side. The final filter runs after the neighbour check and returns only the target day.
 
-   Commit the processed source offset only after the fact and any saved totals or counts are updated successfully. Replaying the same batch should produce the same rows and state. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
+```sql
+with neighbours as (
+    select
+        trade_id,
+        trade_ts,
+        lag(trade_ts) over (matching_trades) as previous_ts,
+        lead(trade_ts) over (matching_trades) as next_ts
+    from trades.main.stg_trades
+    where trade_ts >= timestamp '2025-09-01 00:00:00' - interval '60 seconds'
+        and trade_ts < timestamp '2025-09-02 00:00:00' + interval '60 seconds'
+    window matching_trades as (
+        partition by trader_id, instrument, notional, price
+        order by trade_ts, trade_id
+    )
+)
+select
+    trade_id,
+    coalesce(trade_ts - previous_ts <= interval '60 seconds', false)
+    or coalesce(next_ts - trade_ts <= interval '60 seconds', false)
+        as is_suspected_dup
+from neighbours
+where trade_ts >= timestamp '2025-09-01 00:00:00'
+    and trade_ts < timestamp '2025-09-02 00:00:00'
+order by trade_id;
+```
 
-   The assessment repo builds the sample as a full table. To validate the proposed daily approach, run it and a full rebuild on the same test data. Check that they produce the same results, then compare elapsed time and rows processed.
+The sample flags trades **3001, 3002, 3003 and 3005**.
+
+**Running-total SQL using an opening balance**
+
+Paste this example into a new DuckDB SQL cell. The two `values` blocks stand for the saved balances and Tuesday’s incoming trades.
+
+```sql
+with opening_balances (trader_id, closing_notional) as (
+    values ('T01', 300000)
+),
+new_trades (trade_id, trader_id, trade_ts, notional) as (
+    values
+        (1, 'T01', timestamp '2025-09-02 09:00:00', 50000),
+        (2, 'T01', timestamp '2025-09-02 10:00:00', 20000)
+)
+select
+    t.trade_id,
+    t.notional,
+    coalesce(b.closing_notional, 0) + sum(t.notional) over (
+        partition by t.trader_id
+        order by t.trade_ts, t.trade_id
+        rows between unbounded preceding and current row
+    ) as running_notional
+from new_trades as t
+left join opening_balances as b on t.trader_id = b.trader_id
+order by t.trade_id;
+```
+
+The query returns **350,000** and **370,000**. A trader making their first trade starts at zero.
+
+</details>
 
 ## 2. ETL and validation
 
