@@ -149,20 +149,22 @@ Suppose the warehouse holds **500 million historical trades** and receives **100
    ) }}
    ```
 
-   **Before the late trade.** T01 started Tuesday with Monday’s closing total of **300,000**.
+   **Before the late trade.** In this example, T01 had one Monday POWER trade worth **300,000**. It starts Tuesday’s running total at **300,000** and holds rank 1 for the instrument. These are the Tuesday rows in `fct_trade_metrics`.
 
-   | Trade ID | Tuesday trade time | Notional | Running total |
-   | ---: | --- | ---: | ---: |
-   | 1 | 09:00 | 50,000 | 350,000 |
-   | 2 | 10:00 | 20,000 | 370,000 |
+   | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
+   | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
+   | 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
+   | 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 370000 | 3 |
 
-   **After the late trade.** Trade 3 arrives on Wednesday, but its trade time is Tuesday at **09:30**.
+   **After the late trade.** Trade 3 arrives on Wednesday with `trade_ts = 2025-09-02 09:30:00`. Recalculate in trade-time order.
 
-   | Trade ID | Tuesday trade time | Notional | Corrected running total | What dbt writes for the running-total update |
-   | ---: | --- | ---: | ---: | --- |
-   | 1 | 09:00 | 50,000 | 350,000 | — |
-   | 3 | 09:30 | 10,000 | 360,000 | Insert the new row |
-   | 2 | 10:00 | 20,000 | 380,000 | Delete the old row and insert the corrected row |
+   | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
+   | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
+   | 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
+   | 3 | T01 | POWER_DE_2026 | 10000 | 85.25 | 2025-09-02 09:30:00 | false | 360000 | 4 |
+   | 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 380000 | 3 |
+
+   The incremental query emits trade IDs **3** and **2**. dbt inserts trade 3 and replaces the saved row for trade 2, whose `running_notional` moves from **370,000** to **380,000**.
 
    Wednesday starts at **380,000**. If Wednesday’s trades were already loaded, recalculate their totals too. Recheck duplicate flags for matching trades within 60 seconds of the late trade and refresh ranks for its instrument. Include any older rows whose stored rank changed. If the source deletes a trade, explicitly delete its saved row because its ID is absent from the replacement rows.
 
