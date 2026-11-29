@@ -112,6 +112,97 @@ For example, save the above as `models/intermediate/int_running_notional.sql` an
 
 Apply the same filter-by-trader pattern to duplicate flags and filter by instrument for ranks. Join the results by `trade_id` when building the fact table. For an incremental fact table, collect the IDs returned by any metric update and join to the current values of all three metrics before writing those fact rows. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
 
+<details>
+<summary>dbt examples for duplicate flags, instrument ranks and the fact table</summary>
+
+These examples go with `int_running_notional.sql` above. Try them in a scratch dbt project with `stg_trades` pointing at your example data. Build them together so the fact table reads the updated metrics. On incremental runs, pass the same non-empty `new_trade_ids` list to all four models.
+
+**`int_trade_duplicate_flags.sql`** reads all trades for the traders in the batch. The window still compares only trades with the same trader, instrument, notional and price.
+
+```sql
+{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='trade_id') }}
+
+with neighbours as (
+    select
+        trade_id,
+        trade_ts,
+        lag(trade_ts) over (matching_trades) as previous_ts,
+        lead(trade_ts) over (matching_trades) as next_ts
+    from {{ ref('stg_trades') }}
+    {% if is_incremental() %}
+    where trader_id in (
+        select trader_id
+        from {{ ref('stg_trades') }}
+        where trade_id in ({{ var('new_trade_ids') | join(', ') }})
+    )
+    {% endif %}
+    window matching_trades as (
+        partition by trader_id, instrument, notional, price
+        order by trade_ts, trade_id
+    )
+)
+select
+    trade_id,
+    coalesce(trade_ts - previous_ts <= interval '60 seconds', false)
+    or coalesce(next_ts - trade_ts <= interval '60 seconds', false)
+        as is_suspected_dup
+from neighbours
+```
+
+**`int_trade_ranks.sql`** reads every trade for the instruments in the batch. A new POWER trade can affect the ranks of POWER trades from other traders.
+
+```sql
+{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='trade_id') }}
+
+select
+    trade_id,
+    rank() over (partition by instrument order by notional desc) as notional_rank
+from {{ ref('stg_trades') }}
+{% if is_incremental() %}
+where instrument in (
+    select instrument
+    from {{ ref('stg_trades') }}
+    where trade_id in ({{ var('new_trade_ids') | join(', ') }})
+)
+{% endif %}
+```
+
+**`fct_trade_metrics.sql`** joins the three metric tables on `trade_id`. On incremental runs it writes rows that belong to an affected trader **or** an affected instrument.
+
+```sql
+{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='trade_id') }}
+
+{% if is_incremental() %}
+with batch as (
+    select trader_id, instrument
+    from {{ ref('stg_trades') }}
+    where trade_id in ({{ var('new_trade_ids') | join(', ') }})
+)
+{% endif %}
+select
+    t.trade_id,
+    t.trader_id,
+    t.instrument,
+    t.notional,
+    t.price,
+    t.trade_ts,
+    d.is_suspected_dup,
+    n.running_notional,
+    r.notional_rank
+from {{ ref('stg_trades') }} as t
+inner join {{ ref('int_trade_duplicate_flags') }} as d on t.trade_id = d.trade_id
+inner join {{ ref('int_running_notional') }} as n on t.trade_id = n.trade_id
+inner join {{ ref('int_trade_ranks') }} as r on t.trade_id = r.trade_id
+{% if is_incremental() %}
+where t.trader_id in (select trader_id from batch)
+   or t.instrument in (select instrument from batch)
+{% endif %}
+```
+
+Run `dbt run --profiles-dir . --select +fct_trade_metrics` for the initial build. After adding trade 3 to the source, rerun it with `--vars '{new_trade_ids: [3]}'`. For example, a late POWER trade from T01 updates T01’s running totals and can also change T02’s POWER rank. The fact filter covers both cases.
+
+</details>
+
 **Example.** T01 starts Tuesday at **300,000**. On Wednesday, trade 3 arrives with a Tuesday trade time of **09:30**.
 
 | trade_id | Tuesday trade time | Notional | Running total before | Running total after |
