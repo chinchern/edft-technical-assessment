@@ -58,11 +58,16 @@ The running total includes every input trade and uses `trade_id` to break timest
 
 ### Scaling to 500 million rows
 
-**Build the full table once. On later runs, recalculate only the traders and instruments that changed.** If T01 sends the only new trade today, DuckDB can skip the running totals for everyone else. Use `trade_id` as the dbt key so recalculated rows replace the saved versions.
+Build the whole fact table once. On each daily run, find which traders and instruments the new batch touches, then recalculate those groups. For example, if only **T01** sends a new **POWER** trade, the query can skip running totals for other traders and ranking for other instruments.
 
-#### 1. Measure the existing query
+#### 1. Build and measure once
 
-After `dbt build`, run this in the DuckDB UI. The seven-row example shows the three window operations. At scale, measure elapsed time and rows processed on realistic data before and after the change.
+Read the six fields used by the query, then build the full fact table. Use `EXPLAIN ANALYZE` on representative data to see which window operation takes the most time.
+
+<details>
+<summary>Show the profiling query and the seven-row screenshot</summary>
+
+Run this in the DuckDB UI after `dbt build`.
 
 ```sql
 explain analyze
@@ -71,20 +76,33 @@ select * from trades.main.int_trade_metrics;
 
 <img width="1700" height="1058" alt="DuckDB EXPLAIN ANALYZE output for int_trade_metrics" src="https://github.com/user-attachments/assets/5cfea961-4877-45bf-80b1-e8deafe945b4" />
 
-Keep the six input columns selected in `stg_trades`. For a columnar source such as Parquet, DuckDB can skip unused columns such as broker notes. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
+The screenshot shows the three windows on the sample trades. Measure runtime and rows processed on larger trade history before and after making the incremental change. [DuckDB query profiling](https://duckdb.org/docs/current/sql/statements/profiling)
 
-#### 2. Recalculate the groups that changed
+</details>
 
-| Metric | Which rows to read and recalculate | Example |
-| --- | --- | --- |
-| Duplicate flags and running totals | Read all trades for each trader in the new batch. | If only T01 has a new trade, rerun these two windows for T01. An older T01 trade can have a new flag or total. |
-| Instrument rank | Read all trades for each instrument in the new batch. | If a new POWER trade arrives, rerank all POWER trades. GAS ranks follow their own instrument group. |
+#### 2. Follow one late trade
 
-Use a reliable arrival field or batch ID to find new trades. A trade executed Tuesday may arrive Wednesday. The arrival field finds it on Wednesday, and `trade_ts` puts it in the right place in Tuesday’s running total.
+T01 starts Tuesday at **300,000**. On Wednesday, trade **3** arrives for **10,000**. Its `trade_ts` says it happened on Tuesday at **09:30**. Use the **ingestion batch** to find that it arrived today and **`trade_ts`** to put it in the right position.
+
+| trade_id | Tuesday trade time | notional | Running total before | Running total after |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | 09:00 | 50,000 | 350,000 | 350,000 |
+| 3 | 09:30 | 10,000 | — | 360,000 |
+| 2 | 10:00 | 20,000 | 370,000 | 380,000 |
+
+- **Duplicate flags and running totals** read T01’s trades. This lets the query check for matching trades within 60 seconds and correct trade 2’s total to **380,000**.
+- **Ranks** read all POWER trades. For example, if T02 also has a POWER trade worth **5,000**, it drops from rank **4** to **5** when trade 3 arrives.
 
 #### 3. Save the results with dbt
 
-Here’s the running-total part as an example incremental dbt model. On the first build, `is_incremental()` is false and dbt uses every staged trade. On later runs, pass the IDs from the new batch. Those IDs identify the traders whose **full history** the window needs.
+In the models, `is_incremental()` switches from the full history on the first run to the affected groups on later runs. The SQL calculates the metrics and joins them by `trade_id`. Then dbt’s `delete+insert` strategy replaces saved rows for the returned IDs and inserts new IDs. In the example, it inserts trade 3 and replaces trade 2 and T02’s affected POWER row. The simple group filter can also rewrite rows whose values stayed the same.
+
+<details>
+<summary>Show the four dbt SQL models and commands</summary>
+
+Try these models in a scratch dbt project with `stg_trades` pointing to your example data. Use the same list of new trade IDs for each model. The demo takes IDs from a dbt variable. A production query would get them from the ingestion batch.
+
+**`int_running_notional.sql`** selects the traders in the batch and recalculates their totals from their full trade history.
 
 ```sql
 {{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='trade_id') }}
@@ -109,13 +127,6 @@ where trader_id in (
 ```
 
 For example, save the above as `models/intermediate/int_running_notional.sql` and build it against the initial trades. Add trade 3 to the source behind staging, then run `dbt run --profiles-dir . --select int_running_notional --vars '{new_trade_ids: [3]}'`. dbt renders the inner filter as `where trade_id in (3)`. Pass a non-empty list of integer trade IDs for each incremental demo run. In production, the ingestion job would supply a batch ID or offset, and SQL would read the affected IDs from that batch.
-
-Apply the same filter-by-trader pattern to duplicate flags and filter by instrument for ranks. Join the results by `trade_id` when building the fact table. For an incremental fact table, collect the IDs returned by any metric update and join to the current values of all three metrics before writing those fact rows. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
-
-<details>
-<summary>dbt examples for duplicate flags, instrument ranks and the fact table</summary>
-
-These examples go with `int_running_notional.sql` above. Try them in a scratch dbt project with `stg_trades` pointing at your example data. Build them together so the fact table reads the updated metrics. On incremental runs, pass the same non-empty `new_trade_ids` list to all four models.
 
 **`int_trade_duplicate_flags.sql`** reads all trades for the traders in the batch. The window still compares only trades with the same trader, instrument, notional and price.
 
@@ -199,31 +210,23 @@ where t.trader_id in (select trader_id from batch)
 {% endif %}
 ```
 
-Run `dbt run --profiles-dir . --select +fct_trade_metrics` for the initial build. After adding trade 3 to the source, rerun it with `--vars '{new_trade_ids: [3]}'`. For example, a late POWER trade from T01 updates T01’s running totals and can also change T02’s POWER rank. The fact filter covers both cases.
+Run `dbt run --profiles-dir . --select +fct_trade_metrics` to build the models. After adding trade 3 to the source, rerun with `--vars '{new_trade_ids: [3]}'`. Pass a non-empty list of integer IDs on each incremental demo run. In this case dbt renders the ID filter as `where trade_id in (3)`.
+
+For corrections that move a trade between traders or instruments, include both the old and new groups. For source deletions, remove the deleted IDs from the destination explicitly. Compare the incremental output with a full rebuild before using it at scale. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
 
 </details>
 
-**Example.** T01 starts Tuesday at **300,000**. On Wednesday, trade 3 arrives with a Tuesday trade time of **09:30**.
-
-| trade_id | Tuesday trade time | Notional | Running total before | Running total after |
-| ---: | --- | ---: | ---: | ---: |
-| 1 | 09:00 | 50,000 | 350,000 | 350,000 |
-| 3 | 09:30 | 10,000 | — | 360,000 |
-| 2 | 10:00 | 20,000 | 370,000 | 380,000 |
-
-For the running-total model, dbt replaces T01’s existing rows and inserts trade 3. This simple version may rewrite some T01 rows whose values stayed the same. Wednesday starts at **380,000**. If a trade is corrected or deleted, use the old and new trader or instrument keys to find affected groups and explicitly remove any deleted IDs from the destination.
-
 <details>
-<summary>Full fact-table example and further optimisations</summary>
+<summary>Full trade rows and optional tuning</summary>
 
-**Full fact-table rows before the late trade.** Monday’s opening contribution came from one POWER trade worth **300,000**, which ranks first for the instrument.
+**T01’s Tuesday rows before trade 3.** Monday’s opening contribution came from one POWER trade worth **300,000**, which ranks first for the instrument.
 
 | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
 | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
 | 1 | T01 | POWER_DE_2026 | 50000 | 85.20 | 2025-09-02 09:00:00 | false | 350000 | 2 |
 | 2 | T01 | POWER_DE_2026 | 20000 | 85.30 | 2025-09-02 10:00:00 | false | 370000 | 3 |
 
-**Full fact-table rows after the late trade.**
+**T01’s Tuesday rows after trade 3.**
 
 | trade_id | trader_id | instrument | notional | price | trade_ts | is_suspected_dup | running_notional | notional_rank |
 | ---: | --- | --- | ---: | ---: | --- | --- | ---: | ---: |
