@@ -103,12 +103,12 @@ from {{ ref('stg_trades') }}
 where trader_id in (
     select trader_id
     from {{ ref('stg_trades') }}
-    where trade_id in ({{ var('new_trade_ids') | join(', ') }})
+    where trade_id in {{ var('new_trade_ids', []) }}
 )
 {% endif %}
 ```
 
-For example, save the above as `models/intermediate/int_running_notional.sql` and build it against the initial trades. Add trade 3 to the source behind staging, then run `dbt run --profiles-dir . --select int_running_notional --vars '{new_trade_ids: [3]}'`. In production the ingestion job would supply the batch ID or offset.
+For example, save the above as `models/intermediate/int_running_notional.sql` and build it against the initial trades. Add trade 3 to the source behind staging, then run `dbt run --profiles-dir . --select int_running_notional --vars '{new_trade_ids: [3]}'`. dbt renders the inner filter as `where trade_id in [3]`, using DuckDB’s list syntax. When no IDs are passed, `in []` matches no trades. In production, the ingestion job would supply a batch ID or offset, and SQL would read the affected IDs from that batch.
 
 Apply the same filter-by-trader pattern to duplicate flags and filter by instrument for ranks. Join the results by `trade_id` when building the fact table. For an incremental fact table, collect the IDs returned by any metric update and join to the current values of all three metrics before writing those fact rows. [dbt DuckDB incremental strategies](https://github.com/duckdb/dbt-duckdb#incremental-strategies)
 
