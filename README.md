@@ -29,7 +29,13 @@ This command previews all seven result rows after the build.
 dbt show --profiles-dir . --inline "select * from {{ ref('fct_trade_metrics') }} order by trade_id" --limit 7
 ```
 
-Call `run_pipeline(source_df)` with your DataFrame to run Q2 independently.
+Run Q2 on the sample CSV from the repo root.
+
+```sh
+python q2_pipeline.py
+```
+
+For your own DataFrame, import and call `run_pipeline(source_df)`.
 
 ## 1. Trade analysis
 

@@ -3,6 +3,7 @@
 import logging
 import re
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 import pandas as pd
 from pydantic import (
@@ -155,3 +156,14 @@ def run_pipeline(source_df: pd.DataFrame) -> dict:
             "rows-out": len(clean),
         },
     }
+
+
+if __name__ == "__main__":
+    sample_csv = Path(__file__).resolve().parent / "seeds" / "raw_trades.csv"
+    result = run_pipeline(pd.read_csv(sample_csv, dtype=str))
+
+    print("Batch counts", result["stats"])
+    print("\nClean trades")
+    print(result["clean"].to_string(index=False))
+    print("\nRejected trades")
+    print(result["rejected"].to_string(index=False))
